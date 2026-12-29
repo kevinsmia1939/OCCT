@@ -2,6 +2,28 @@
 set(OCCT_BRepClass3d_FILES_LOCATION "${CMAKE_CURRENT_LIST_DIR}")
 
 set(OCCT_BRepClass3d_FILES
+  BRepClass3d_ImplicitBody.hxx
+  BRepClass3d_ImplicitBodyInternal.pxx
+  BRepClass3d_ImplicitBodyContact.pxx
+  BRepClass3d_ImplicitBody.cxx
+  BRepClass3d_ImplicitBodyShells.cxx
+  BRepClass3d_ImplicitBodyEnclosures.cxx
+  BRepClass3d_ImplicitBodyMaterial.cxx
+  BRepClass3d_ImplicitTrim.hxx
+  BRepClass3d_ImplicitTrimIO.hxx
+  BRepClass3d_ImplicitTrimIO.cxx
+  BRepClass3d_ImplicitTrimIOStream.pxx
+  BRepClass3d_ImplicitTrimIOGeometry.pxx
+  BRepClass3d_ImplicitTrimIOEdges.pxx
+  BRepClass3d_ImplicitTrimInternal.pxx
+  BRepClass3d_ImplicitTrimMotion.pxx
+  BRepClass3d_ImplicitTrim.cxx
+  BRepClass3d_ImplicitTrimBores.cxx
+  BRepClass3d_ImplicitTrimContacts.cxx
+  BRepClass3d_ImplicitTrimSubdivision.cxx
+  BRepClass3d_ImplicitTrimConnectivity.cxx
+  BRepClass3d_ImplicitTrimCover.cxx
+  BRepClass3d_ImplicitTrimAssembly.cxx
   BRepClass3d_ImplicitCylinder.hxx
   BRepClass3d_ImplicitCylinder.cxx
   BRepClass3d_ImplicitCylinderIO.hxx

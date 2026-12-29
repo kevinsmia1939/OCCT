@@ -16,6 +16,7 @@
 
 #include <BRep_Curve3D.hxx>
 #include <BRep_TImplicitFace.hxx>
+#include <BRep_TImplicitRegion.hxx>
 #include <Standard_TypeMismatch.hxx>
 #include <BRep_CurveOnClosedSurface.hxx>
 #include <BRep_CurveOnSurface.hxx>
@@ -1786,6 +1787,21 @@ bool BRep_Tool::IsClosed(const TopoDS_Shape& theShape)
       {
         aMap.Remove(E);
       }
+    }
+    if (!hasBound && theShape.Closed())
+    {
+      // One complete mathematical sheet (e.g. the wall of an enclosed
+      // spherical cavity) can be closed without any boundary curves.
+      // Never infer this from an untrimmed field or an empty shell.
+      TopoDS_Iterator it(theShape);
+      if (!it.More() || it.Value().ShapeType() != TopAbs_FACE || !it.Value().Closed()
+          || (it.Value().Orientation() != TopAbs_FORWARD
+              && it.Value().Orientation() != TopAbs_REVERSED)
+          || TopoDS_Iterator(it.Value()).More()
+          || occ::down_cast<BRep_TImplicitRegion>(it.Value().TShape()).IsNull())
+        return false;
+      it.Next();
+      return !it.More();
     }
     return hasBound && aMap.IsEmpty();
   }

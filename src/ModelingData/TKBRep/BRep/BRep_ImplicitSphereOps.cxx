@@ -12,7 +12,9 @@
 #include <TopoDS_Vertex.hxx>
 #include <Poly_Triangle.hxx>
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <typeinfo>
 
@@ -40,7 +42,81 @@ struct Sphere
 {
   gp_Pnt Center;
   double Radius, Tolerance;
+  double PlacementError = 0;
 };
+
+// Exact zero test for a short sum of products of finite binary64 values.
+// Each 53-bit significand occupies four 16-bit digits. The least possible
+// exponent after frexp is -1073-53, so every product fits the fixed array.
+// At most 12 products with coefficients of magnitude <= 2 are accumulated.
+// Even 12*16 shifted partial products per digit fit in a signed 64-bit word.
+class ProductSum
+{
+  static_assert(std::numeric_limits<double>::is_iec559 && std::numeric_limits<double>::digits == 53);
+  static constexpr int Base = 65536;
+  std::array<std::int64_t,272> Digits{};
+public:
+  void add(double a, double b, int coefficient)
+  {
+    if (a == 0 || b == 0) return;
+    int ea = 0, eb = 0;
+    const auto x = std::int64_t(std::ldexp(std::frexp(a,&ea),53));
+    const auto y = std::int64_t(std::ldexp(std::frexp(b,&eb),53));
+    const int shift = ea+eb+2*1073;
+    const auto w = std::int64_t(coefficient) * (1 << (shift%16));
+    int i = shift/16;
+    for (auto u=x; u; u/=Base,++i)
+    {
+      int j = i;
+      for (auto v=y; v; v/=Base,++j)
+        Digits[j] += (u%Base)*(v%Base)*w;
+    }
+  }
+  bool isZero() const
+  {
+    std::int64_t carry = 0;
+    for (auto digit : Digits)
+    {
+      carry += digit;
+      if (carry%Base) return false;
+      carry /= Base;
+    }
+    return carry == 0;
+  }
+};
+
+bool exactPlacement(const Geom_ImplicitSphere& s, const gp_Trsf& t, const gp_Pnt& p, double r)
+{
+  ProductSum radius;
+  radius.add(s.Radius(),std::abs(t.ScaleFactor()),1);
+  radius.add(r,1.,-1);
+  if (!radius.isZero()) return false;
+  for (int i=1; i<=3; ++i)
+  {
+    ProductSum center;
+    for (int j=1; j<=3; ++j) center.add(s.Center().Coord(j),t.Value(i,j),1);
+    center.add(t.Value(i,4),1.,1);
+    center.add(p.Coord(i),1.,-1);
+    if (!center.isZero()) return false;
+  }
+  return true;
+}
+
+bool exactContact(const Sphere& a, const Sphere& b, bool external)
+{
+  ProductSum sum;
+  for (int i=1; i<=3; ++i)
+  {
+    const double x = a.Center.Coord(i), y = b.Center.Coord(i);
+    sum.add(x,x,1);
+    sum.add(y,y,1);
+    sum.add(x,y,-2);
+  }
+  sum.add(a.Radius,a.Radius,-1);
+  sum.add(b.Radius,b.Radius,-1);
+  sum.add(a.Radius,b.Radius,external ? -2 : 2);
+  return sum.isZero();
+}
 
 Sphere sphere(const TopoDS_Face& face)
 {
@@ -60,7 +136,11 @@ Sphere sphere(const TopoDS_Face& face)
   require(std::isfinite(r) && r > 0 && std::isfinite(c.X()) && std::isfinite(c.Y())
             && std::isfinite(c.Z()) && std::isfinite(data->Tolerance()) && data->Tolerance() > 0,
           "Non-finite placed sphere");
-  return {c, r, data->Tolerance()};
+  double error = 0;
+  if (!exactPlacement(*s,t,c,r))
+    error = 64*std::numeric_limits<double>::epsilon()
+          * (1.+r+t.TranslationPart().Modulus()+s->Center().XYZ().Modulus()*std::abs(t.ScaleFactor()));
+  return {c, r, data->Tolerance(), error};
 }
 
 TopoDS_Face full(const Sphere& s)
@@ -154,20 +234,39 @@ TopoDS_Face BRep_ImplicitSphereOps::Trim(const TopoDS_Face& input, const gp_Pln&
   return patch(s, gp_Pln(c, n), circleEdge(c, n, radius, s.Tolerance), true);
 }
 
-BRep_ImplicitSphereOps::Result BRep_ImplicitSphereOps::Boolean(const TopoDS_Face& left,
-                                                               const TopoDS_Face& right,
-                                                               Operation          op)
+BRep_ImplicitSphereOps::Contact BRep_ImplicitSphereOps::ClassifyContact(
+  const TopoDS_Face& left, const TopoDS_Face& right)
 {
-  require(op == Operation::Common || op == Operation::Fuse || op == Operation::Cut,
-          "Unknown sphere Boolean operation");
-  Sphere       a = sphere(left), b = sphere(right);
+  const Sphere a = sphere(left), b = sphere(right);
   const double tol = std::max(a.Tolerance, b.Tolerance);
-  a.Tolerance = b.Tolerance = tol;
-  const double d            = a.Center.Distance(b.Center);
-  require(std::isfinite(d), "Non-finite sphere separation");
-  require(std::abs(d - (a.Radius + b.Radius)) > tol
-            && std::abs(d - std::abs(a.Radius - b.Radius)) > tol,
-          "Tangency/coincidence or tolerance-ambiguous sphere Boolean");
+  const double d = a.Center.Distance(b.Center);
+  const double outer = a.Radius + b.Radius, inner = std::abs(a.Radius - b.Radius);
+  require(std::isfinite(d) && std::isfinite(outer), "Non-finite sphere separation");
+  if (left.IsSame(right)) return Contact::Coincident;
+  const double placement = a.PlacementError+b.PlacementError;
+  if (placement == 0.)
+  {
+    if (a.Center.X() == b.Center.X() && a.Center.Y() == b.Center.Y()
+        && a.Center.Z() == b.Center.Z() && a.Radius == b.Radius)
+      return Contact::Coincident;
+    if (exactContact(a,b,true)) return Contact::ExternalTangent;
+    if (exactContact(a,b,false)) return Contact::InternalTangent;
+  }
+  const double band = tol + placement + 32*std::numeric_limits<double>::epsilon()*std::max(d,outer);
+  if (std::abs(d-outer) <= band || std::abs(d-inner) <= band)
+    return Contact::Ambiguous;
+  return d > outer ? Contact::Separate : d < inner ? Contact::Contained : Contact::Crossing;
+}
+
+namespace
+{
+BRep_ImplicitSphereOps::Result wholeSphereBoundary(const Sphere& a,
+                                                  const Sphere& b,
+                                                  BRep_ImplicitSphereOps::Operation op,
+                                                  bool external)
+{
+  using Operation = BRep_ImplicitSphereOps::Operation;
+  using Result = BRep_ImplicitSphereOps::Result;
   Result       result;
   BRep_Builder builder;
   builder.MakeCompound(result.Boundary);
@@ -178,7 +277,7 @@ BRep_ImplicitSphereOps::Result BRep_ImplicitSphereOps::Boolean(const TopoDS_Face
     result.Faces.push_back(face);
     result.Sources.push_back(source);
   };
-  if (d > a.Radius + b.Radius)
+  if (external)
   {
     if (op != Operation::Common)
       add(full(a), 0);
@@ -186,7 +285,7 @@ BRep_ImplicitSphereOps::Result BRep_ImplicitSphereOps::Boolean(const TopoDS_Face
       add(full(b), 1);
     return result;
   }
-  if (d < std::abs(a.Radius - b.Radius))
+  else
   {
     const bool aInside = a.Radius < b.Radius;
     if (op == Operation::Common)
@@ -200,6 +299,70 @@ BRep_ImplicitSphereOps::Result BRep_ImplicitSphereOps::Boolean(const TopoDS_Face
     }
     return result;
   }
+}
+} // namespace
+
+BRep_ImplicitSphereOps::TangentResult BRep_ImplicitSphereOps::TangentBoolean(
+  const TopoDS_Face& left, const TopoDS_Face& right, Operation op)
+{
+  require(op == Operation::Common || op == Operation::Fuse || op == Operation::Cut,
+          "Unknown sphere Boolean operation");
+  const Contact kind = ClassifyContact(left, right);
+  const bool external = kind == Contact::ExternalTangent;
+  require(external || kind == Contact::InternalTangent, "Expected proven sphere point contact");
+  Sphere a = sphere(left), b = sphere(right);
+  const double tol = std::max(a.Tolerance, b.Tolerance);
+  a.Tolerance = b.Tolerance = tol;
+  // Always start on the larger sphere for internal contact.
+  const Sphere& first = a.Radius >= b.Radius ? a : b;
+  const Sphere& second = a.Radius >= b.Radius ? b : a;
+  const double span = external ? first.Radius + second.Radius : first.Radius - second.Radius;
+  const double ratio = first.Radius / span;
+  gp_Pnt point;
+  double scale = first.Radius;
+  for (int axis = 1; axis <= 3; ++axis)
+  {
+    const double origin = first.Center.Coord(axis);
+    const double delta = second.Center.Coord(axis) - origin;
+    point.SetCoord(axis, std::fma(delta, ratio, origin));
+    scale = std::max(scale, std::abs(origin));
+  }
+  require(32 * std::numeric_limits<double>::epsilon() * scale <= tol
+            && std::abs(point.Distance(a.Center) - a.Radius) <= tol
+            && std::abs(point.Distance(b.Center) - b.Radius) <= tol,
+          "Sphere contact exceeds coordinate precision");
+  TopoDS_Vertex vertex;
+  BRep_Builder().MakeVertex(vertex, point, tol);
+  return {wholeSphereBoundary(a, b, op, external), vertex, kind};
+}
+
+BRep_ImplicitSphereOps::Result BRep_ImplicitSphereOps::Boolean(const TopoDS_Face& left,
+                                                               const TopoDS_Face& right,
+                                                               Operation          op)
+{
+  require(op == Operation::Common || op == Operation::Fuse || op == Operation::Cut,
+          "Unknown sphere Boolean operation");
+  Sphere       a = sphere(left), b = sphere(right);
+  const double tol = std::max(a.Tolerance, b.Tolerance);
+  a.Tolerance = b.Tolerance = tol;
+  const double d            = a.Center.Distance(b.Center);
+  const Contact contact = ClassifyContact(left, right);
+  require(contact != Contact::Coincident, "Coincident sphere Boolean");
+  require(contact != Contact::ExternalTangent && contact != Contact::InternalTangent,
+          "Tangent sphere Boolean requires point-contact topology");
+  require(contact != Contact::Ambiguous, "Tolerance-ambiguous sphere Boolean");
+  if (contact == Contact::Separate || contact == Contact::Contained)
+    return wholeSphereBoundary(a, b, op, contact == Contact::Separate);
+  Result       result;
+  BRep_Builder builder;
+  builder.MakeCompound(result.Boundary);
+  auto add = [&](TopoDS_Face face, int source, bool reversed = false) {
+    if (reversed)
+      face.Reverse();
+    builder.Add(result.Boundary, face);
+    result.Faces.push_back(face);
+    result.Sources.push_back(source);
+  };
   const gp_Dir n(gp_Vec(a.Center, b.Center));
   // Scale the computation to avoid squaring large model lengths.
   const double x            = 0.5 * (d + (a.Radius - b.Radius) * ((a.Radius + b.Radius) / d));

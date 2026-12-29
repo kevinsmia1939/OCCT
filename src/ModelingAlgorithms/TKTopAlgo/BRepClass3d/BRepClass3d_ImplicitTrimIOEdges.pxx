@@ -1,0 +1,247 @@
+// Copyright (c) 2026 Kavin Teenakul
+// SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
+#include "BRepClass3d_ImplicitTrimIOGeometry.pxx"
+#include <Geom2d_BSplineCurve.hxx>
+#include <Geom_BSplineCurve.hxx>
+#include <NCollection_IndexedMap.hxx>
+#include <TopExp.hxx>
+#include <TopTools_ShapeMapHasher.hxx>
+#include <TopoDS.hxx>
+#include <TopoDS_Iterator.hxx>
+
+namespace BRepClass3d_TrimIO
+{
+using Map  = NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher>;
+using Pair = std::array<int, 2>;
+
+inline void vertex(Writer& out, const TopoDS_Vertex& v)
+{
+  out.xyz(BRep_Tool::Pnt(TopoDS::Vertex(v.Located({}))));
+  out.real(BRep_Tool::Tolerance(v));
+}
+
+inline void vertex(Reader& in, TopoDS_Vertex& v)
+{
+  const auto point = in.point();
+  BRep_Builder().MakeVertex(v, point, in.tolerance());
+}
+
+template <class Curve>
+void spline(const occ::handle<Curve>& c, double first, double last, int n)
+{
+  require(!c.IsNull() && c->Degree() == 1 && !c->IsRational() && !c->IsPeriodic()
+            && c->NbPoles() == n && c->NbKnots() == n && first == 0. && last == n - 1.
+            && c->FirstParameter() == first && c->LastParameter() == last,
+          "Expected a synchronized linear trim spline");
+}
+
+inline void edges(Writer& out, const Trim::Result& g, const Map& vertices)
+{
+  out.count(g.Edges.size(), MaxEdges);
+  require(g.EdgeFaces.size() == g.Edges.size() && g.ChartEdges.size() == g.Edges.size());
+  for (size_t i = 0; i < g.Edges.size(); ++i)
+  {
+    Work::Checkpoint();
+    const auto& edge = g.Edges[i];
+    require(edge.Orientation() == TopAbs_FORWARD && BRep_Tool::SameParameter(edge)
+            && BRep_Tool::SameRange(edge) && !BRep_Tool::Degenerated(edge));
+    const auto& faces = g.EdgeFaces[i];
+    for (int f : faces)
+      out.index(f, g.Faces.size());
+    require(faces[0] != faces[1]
+            && g.ChartEdges[i] == (g.Sources[faces[0]] == g.Sources[faces[1]]));
+    TopoDS_Vertex a, b;
+    TopExp::Vertices(edge, a, b);
+    out.index(vertices.FindIndex(a) - 1, g.Vertices.size());
+    out.index(vertices.FindIndex(b) - 1, g.Vertices.size());
+    require(edge.Closed() == a.IsSame(b));
+    out.real(BRep_Tool::Tolerance(edge));
+    double          first, last;
+    TopLoc_Location loc;
+    const auto curve = occ::down_cast<Geom_BSplineCurve>(BRep_Tool::Curve(edge, loc, first, last));
+    require(!curve.IsNull() && loc == g.Boundary.Location());
+    const int n = curve->NbPoles();
+    spline(curve, first, last, n);
+    out.count(n, MaxPoles);
+    for (int k = 1; k <= n; ++k)
+    {
+      Work::Checkpoint();
+      out.xyz(curve->Pole(k));
+      out.real(curve->Knot(k));
+    }
+    for (int f : faces)
+    {
+      if (g.Sources[f] < 0)
+        continue;
+      bool       stored = false;
+      const auto pc     = occ::down_cast<Geom2d_BSplineCurve>(
+        BRep_Tool::CurveOnSurface(edge, g.Faces[f], first, last, &stored));
+      require(stored);
+      spline(pc, first, last, n);
+      for (int k = 1; k <= n; ++k)
+      {
+        Work::Checkpoint();
+        require(curve->Knot(k) == pc->Knot(k));
+        out.real(pc->Pole(k).X());
+        out.real(pc->Pole(k).Y());
+      }
+    }
+  }
+}
+
+inline std::vector<Pair> edges(Reader& in, Trim::Result& g, const std::vector<Surface>& surfaces)
+{
+  const int         count = in.count(MaxEdges, 92);
+  std::vector<Pair> ends(count);
+  g.Edges.resize(count);
+  g.EdgeFaces.resize(count);
+  std::vector<bool> used(g.Vertices.size());
+  BRep_Builder      builder;
+  for (int i = 0; i < count; ++i)
+  {
+    Work::Checkpoint();
+    auto& edge  = g.Edges[i];
+    auto& faces = g.EdgeFaces[i];
+    for (int& f : faces)
+      f = in.index(g.Faces.size());
+    require(faces[0] != faces[1] && g.FaceComponents[faces[0]] == g.FaceComponents[faces[1]]
+              && g.FaceRegions[faces[0]] == g.FaceRegions[faces[1]],
+            "Bad native edge incidence");
+    g.ChartEdges.push_back(g.Sources[faces[0]] == g.Sources[faces[1]]);
+    for (int& v : ends[i])
+    {
+      v       = in.index(g.Vertices.size());
+      used[v] = true;
+    }
+    const auto tolerance = in.tolerance();
+    const int  n         = in.count(MaxPoles, 32);
+    require(n >= 2);
+    NCollection_Array1<gp_Pnt> poles(1, n);
+    NCollection_Array1<double> knots(1, n);
+    NCollection_Array1<int>    multiplicities(1, n);
+    for (int k = 1; k <= n; ++k)
+    {
+      Work::Checkpoint();
+      poles(k)          = in.point();
+      knots(k)          = in.real();
+      multiplicities(k) = k == 1 || k == n ? 2 : 1;
+      if (k > 1)
+        require(knots(k) > knots(k - 1) && poles(k).SquareDistance(poles(k - 1)) > 0.);
+    }
+    require(knots(1) == 0. && knots(n) == n - 1.);
+    const occ::handle<Geom_BSplineCurve> curve =
+      new Geom_BSplineCurve(poles, knots, multiplicities, 1);
+    builder.MakeEdge(edge, curve, tolerance);
+    for (int j : {0, 1})
+    {
+      auto v = g.Vertices[ends[i][j]];
+      require(BRep_Tool::Pnt(v).IsEqual(poles(j == 0 ? 1 : n), 0.)
+                && BRep_Tool::Tolerance(v) >= tolerance,
+              "Detached native trim vertex");
+      v.Orientation(j == 0 ? TopAbs_FORWARD : TopAbs_REVERSED);
+      builder.Add(edge, v);
+      builder.UpdateVertex(v, j == 0 ? 0. : n - 1., edge, tolerance);
+    }
+    builder.Range(edge, 0., n - 1.);
+    edge.Closed(ends[i][0] == ends[i][1]);
+    for (int f : faces)
+    {
+      if (surfaces[f].IsNull())
+        continue;
+      NCollection_Array1<gp_Pnt2d> uv(1, n);
+      for (int k = 1; k <= n; ++k)
+      {
+        Work::Checkpoint();
+        const double u = in.real(), v = in.real();
+        uv(k).SetCoord(u, v);
+        require(surfaces[f]->Value(u, v).Distance(poles(k)) <= tolerance,
+                "Stored chart curve outside edge tolerance");
+      }
+      const occ::handle<Geom2d_BSplineCurve> pc =
+        new Geom2d_BSplineCurve(uv, knots, multiplicities, 1);
+      builder.UpdateEdge(edge, pc, surfaces[f], TopLoc_Location(), tolerance);
+      builder.Range(edge, surfaces[f], TopLoc_Location(), 0., n - 1.);
+    }
+    builder.SameRange(edge, true);
+    builder.SameParameter(edge, true);
+  }
+  require(std::find(used.begin(), used.end(), false) == used.end(), "Loose native vertex");
+  return ends;
+}
+
+inline void wires(Writer& out, const Trim::Result& g, const Map& edgeMap)
+{
+  for (const auto& face : g.Faces)
+  {
+    out.count(face.NbChildren(), g.Edges.size());
+    for (TopoDS_Iterator w(face); w.More(); w.Next())
+    {
+      Work::Checkpoint();
+      const auto& wire = w.Value();
+      require(wire.ShapeType() == TopAbs_WIRE && wire.Closed()
+              && wire.Orientation() == TopAbs_FORWARD);
+      out.count(wire.NbChildren(), g.Edges.size());
+      for (TopoDS_Iterator e(wire); e.More(); e.Next())
+      {
+        require(e.Value().Orientation() == TopAbs_FORWARD
+                || e.Value().Orientation() == TopAbs_REVERSED);
+        out.index(edgeMap.FindIndex(e.Value()) - 1, g.Edges.size());
+        out.flag(e.Value().Orientation() == TopAbs_REVERSED);
+      }
+    }
+  }
+}
+
+inline void wires(Reader& in, Trim::Result& g, const std::vector<Pair>& ends)
+{
+  BRep_Builder builder;
+  builder.MakeCompound(g.Boundary);
+  std::vector<Pair> actual(g.Edges.size(), Pair{-1, -1});
+  std::vector<int>  outgoing(g.Vertices.size(), -1);
+  for (int f = 0; f < int(g.Faces.size()); ++f)
+  {
+    auto&     face  = g.Faces[f];
+    const int loops = in.count(g.Edges.size(), 12);
+    require(loops > 0 || g.Sources[f] < 0, "Unbounded conventional chart");
+    const bool reversed = face.Orientation() == TopAbs_REVERSED;
+    face.Orientation(TopAbs_FORWARD);
+    for (int j = 0; j < loops; ++j)
+    {
+      Work::Checkpoint();
+      TopoDS_Wire wire;
+      builder.MakeWire(wire);
+      const int length = in.count(g.Edges.size(), 8);
+      require(length > 0);
+      int first = -1, last = -1;
+      for (int k = 0; k < length; ++k)
+      {
+        Work::Checkpoint();
+        const int e    = in.index(g.Edges.size());
+        const int sign = in.flag() ? 1 : 0;
+        require(g.EdgeFaces[e][sign] == f && actual[e][sign] == -1, "Invalid directed edge use");
+        actual[e][sign] = f;
+        const int start = ends[e][sign];
+        require(outgoing[start] != f && (k == 0 || start == last), "Invalid stored wire");
+        outgoing[start] = f;
+        if (!k)
+          first = start;
+        last      = ends[e][1 - sign];
+        auto edge = g.Edges[e];
+        if (sign)
+          edge.Reverse();
+        builder.Add(wire, edge);
+      }
+      require(last == first, "Open stored wire");
+      wire.Closed(true);
+      if (reversed)
+        wire.Reverse();
+      builder.Add(face, wire);
+    }
+    face.Closed(loops == 0);
+    if (reversed)
+      face.Reverse();
+    builder.Add(g.Boundary, face);
+  }
+  require(actual == g.EdgeFaces, "Unused native trim edge");
+}
+} // namespace BRepClass3d_TrimIO

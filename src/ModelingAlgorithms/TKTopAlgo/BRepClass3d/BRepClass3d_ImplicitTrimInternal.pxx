@@ -1,0 +1,157 @@
+// Copyright (c) 2026 Kavin Teenakul
+// SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
+#ifndef _BRepClass3d_ImplicitTrimInternal_HeaderFile
+#define _BRepClass3d_ImplicitTrimInternal_HeaderFile
+
+#include <BRepClass3d_ImplicitTrim.hxx>
+#include <BRepClass3d_ImplicitWork.hxx>
+#include <BRep_TImplicitRegion.hxx>
+#include <Geom_Surface.hxx>
+#include <TopoDS_Solid.hxx>
+#include <TopoDS_Wire.hxx>
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <map>
+#include <set>
+
+namespace BRepClass3d_Trim
+{
+using Trim           = BRepClass3d_ImplicitTrim;
+using Work           = BRepClass3d_ImplicitWork;
+using Support        = BRep_TImplicitRegion::Support;
+using Kind           = Support::Kind;
+using Triangle       = std::array<int, 3>;
+using Pair           = std::pair<int, int>;
+constexpr double Eps = std::numeric_limits<double>::epsilon();
+
+struct Failure
+{
+  Trim::Status State;
+  const char*  Reason;
+};
+
+inline void check(bool         valid,
+                  const char*  reason,
+                  Trim::Status state = Trim::Status::InvalidTopology)
+{
+  if (!valid)
+    throw Failure{state, reason};
+}
+
+struct Equation
+{
+  // Physical support equations are negative on retained material. Smooth
+  // sphere and radial quadratics avoid an axis/center distance singularity.
+  Support                         Surface;
+  occ::handle<Geom_ImplicitField> Field;
+  gp_Trsf                         Inverse;
+  double                          Factor = 1, Hessian = 0, Error = 0, GradientError = 0;
+  double                          Value(const gp_Pnt&) const;
+  gp_Vec                          Gradient(const gp_Pnt&) const;
+};
+
+struct Corner
+{
+  gp_Pnt        Anchor;
+  gp_Vec        Gradient;
+  double        Radius   = 0;
+  bool          Isolated = false;
+  bool          Retained = false;
+  TopoDS_Vertex Source;
+};
+
+struct Input
+{
+  enum class Restriction
+  {
+    Both,
+    CarrierOnly,
+    FieldOnly,
+    Empty
+  };
+  Restriction Active = Restriction::Both;
+
+  struct Contact
+  {
+    TopoDS_Shape Shape;
+    int          SupportId = -1; //!< Conventional source face or -1 for a field extremum.
+  };
+
+  std::vector<Contact>                       Contacts;
+  TopoDS_Face                                Field;
+  TopoDS_Solid                               Solid;
+  std::vector<TopoDS_Face>                   Sources;
+  std::vector<Support>                       Supports;
+  std::vector<Corner>                        Corners;
+  std::vector<BRep_TImplicitFace::DomainBox> Exclusions;
+  double                CornerShift = 0; //!< Worst nodal change, in normalized equation units.
+  std::vector<Equation> Functions;       //!< Field, carrier constraints, then auxiliary cuts.
+  gp_Trsf               FieldTransform;
+  gp_Pnt                Low, High;
+  int                   OuterRound = -1; //!< Function index of the outer curved support, if any.
+  std::vector<int>      ChartStarts; //!< First auxiliary equation of each curved support, else -1.
+  bool                  Negative = true;
+  double                Reserve  = 0;
+
+  int Count() const { return int(Sources.size()) + 1; }
+
+  bool ignored(int index) const
+  {
+    return (index == 0 && Active == Restriction::CarrierOnly)
+           || (index > 0 && Active == Restriction::FieldOnly);
+  }
+};
+
+//! Validate the cylindrical holes and identify the inner cap edges.
+std::vector<TopoDS_Edge> boreRims(Input&);
+
+//! Exact tangencies between a sphere and planar or cylindrical limits.
+void sphereSupportContacts(Input&, double tolerance);
+
+struct Reference
+{
+  // Temporary enclosure of a terminal tetrahedron and the upper bound
+  // on the speed of any boundary point there during the homotopy.
+  struct MotionCell
+  {
+    gp_XYZ Low, High;
+    double Speed;
+  };
+
+  std::vector<MotionCell> Motion;
+  std::vector<gp_Pnt>     Nodes;
+  std::vector<Triangle>   Triangles;
+  std::vector<int>        Patches; //!< 4 * support index + local chart.
+  std::vector<int>        Faces;
+  std::vector<int>        FacePatches;
+  std::vector<int>        FaceComponents, FaceRegions;
+
+  struct Segment
+  {
+    int First, Last, ForwardFace, ReverseFace;
+  };
+
+  std::vector<Segment> Segments;
+};
+
+//! Private mathematical data retained only during solid qualification.
+struct Construction
+{
+  Input                              Source;
+  std::vector<Reference::MotionCell> Motion;
+  gp_Trsf                            ToWorld;
+  gp_Trsf                            ToLocal;
+  double                             PlacementError = 0;
+};
+
+Input     read(const TopoDS_Face&, const TopoDS_Solid&, bool, const Trim::Settings&);
+Reference subdivide(const Input&, const Trim::Settings&, Trim::Result&);
+void      connect(Reference&, const Trim::Settings&);
+std::vector<BRep_TImplicitRegion::Cover> separate(const Input&,
+                                                  Reference&,
+                                                  double,
+                                                  const Trim::Settings&);
+void assemble(const Input&, Reference&, const Trim::Settings&, Trim::Result&);
+} // namespace BRepClass3d_Trim
+#endif

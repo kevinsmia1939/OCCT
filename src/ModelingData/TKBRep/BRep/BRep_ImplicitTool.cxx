@@ -7,6 +7,7 @@
 #include <BRep_TImplicitSpherePatch.hxx>
 #include <BRep_TImplicitPlanePatch.hxx>
 #include <BRep_TImplicitCylinderPatch.hxx>
+#include <BRep_TImplicitRegion.hxx>
 #include <BRep_Tool.hxx>
 #include <Standard_DomainError.hxx>
 #include <Standard_TypeMismatch.hxx>
@@ -112,11 +113,17 @@ bool BRep_ImplicitTool::IsInDomain(const TopoDS_Face& f, const gp_Pnt& p)
 {
   checkPoint(p);
   const auto& data  = faceData(f);
-  gp_Pnt      local = p.Transformed(placement(f).Inverted());
+  const auto inverse = placement(f).Inverted();
+  gp_Pnt      local = p.Transformed(inverse);
   checkPoint(local);
+  const auto* region = dynamic_cast<const BRep_TImplicitRegion*>(&data);
+  const double slack = region ? 128 * std::numeric_limits<double>::epsilon()
+                             * (1. + local.XYZ().Modulus() + std::abs(inverse.ScaleFactor())
+                                                           * p.XYZ().Modulus()) : 0.;
+  if (!std::isfinite(slack)) return false;
   for (int axis = 1; axis <= 3; ++axis)
-    if (local.Coord(axis) < data.Minimum().Coord(axis)
-        || local.Coord(axis) > data.Maximum().Coord(axis))
+    if (local.Coord(axis) < data.Minimum().Coord(axis) - slack
+        || local.Coord(axis) > data.Maximum().Coord(axis) + slack)
       return false;
   for (const auto& box : data.ExcludedDomains())
     if (local.X() >= box[0].X() && local.X() <= box[1].X()
@@ -133,14 +140,79 @@ bool BRep_ImplicitTool::IsInDomain(const TopoDS_Face& f, const gp_Pnt& p)
            <= 0;
   if (const auto* patch = dynamic_cast<const BRep_TImplicitCylinderPatch*>(&data))
     return patch->Contains(local);
+  if (region)
+    return region->Contains(local, slack);
   return true;
 }
+
+namespace
+{
+bool admissibleBracket(const TopoDS_Face& f, const gp_Pnt& a, const gp_Pnt& b)
+{
+  const auto& data = faceData(f);
+  if (!BRep_ImplicitTool::IsInDomain(f, a) || !BRep_ImplicitTool::IsInDomain(f, b))
+    return false;
+  // Endpoint checks suffice for convex boxes, cylinders and patch halfspaces. Closed
+  // exclusion boxes also require a segment test, so a thin removed region
+  // cannot hide between admissible endpoints.
+  const auto inverse = placement(f).Inverted();
+  const auto localA = a.Transformed(inverse), localB = b.Transformed(inverse);
+  if (const auto* region = dynamic_cast<const BRep_TImplicitRegion*>(&data))
+  {
+    const auto first = localA.Transformed(region->FieldToConstruction());
+    const auto last  = localB.Transformed(region->FieldToConstruction());
+    // Both endpoints can be admissible on opposite sides of a through
+    // hole. Test the closest radial point on the *whole* bracket.
+    for (const auto& support : region->Supports())
+    {
+      if (support.Type != BRep_TImplicitRegion::Support::Kind::Bore)
+        continue;
+      const gp_Vec u(support.Frame.XDirection()), v(support.Frame.YDirection());
+      const gp_Vec start(support.Frame.Location(), first), step(first, last);
+      const double x = step.Dot(u), y = step.Dot(v), length = std::hypot(x, y);
+      if (length == 0.)
+        continue;
+      const double along = -(start.Dot(u) * (x / length) + start.Dot(v) * (y / length));
+      if (!std::isfinite(along)
+          || (along > 0. && along < length
+              && !support.Contains(first.Translated(step * (along / length)))))
+        return false;
+    }
+    // A component separator is also nonconvex. Require the entire
+    // bracket box to belong to the same component.
+    if (!region->Component().ContainsBox(first, last))
+      return false;
+  }
+  for (const auto& box : data.ExcludedDomains())
+  {
+    double low = 0, high = 1;
+    for (int axis = 1; axis <= 3 && low <= high; ++axis)
+    {
+      const double d = localB.Coord(axis) - localA.Coord(axis);
+      if (d == 0)
+      {
+        if (localA.Coord(axis) < box[0].Coord(axis) || localA.Coord(axis) > box[1].Coord(axis))
+          high = -1;
+      }
+      else
+      {
+        double first = (box[0].Coord(axis) - localA.Coord(axis)) / d;
+        double last = (box[1].Coord(axis) - localA.Coord(axis)) / d;
+        if (first > last) std::swap(first, last);
+        low = std::max(low, first); high = std::min(high, last);
+      }
+    }
+    if (low <= high) return false;
+  }
+  return true;
+}
+} // namespace
 
 BRep_ImplicitTool::Projection BRep_ImplicitTool::Project(
   const TopoDS_Face& f, const gp_Pnt& seed, double tolerance, double maximumDistance,
   int maximumIterations)
 {
-  const auto& data = faceData(f);
+  faceData(f);
   checkPoint(seed);
   if (!std::isfinite(tolerance) || tolerance <= 0 || !std::isfinite(maximumDistance)
       || maximumDistance <= 0 || maximumIterations < 1 || maximumIterations > 64)
@@ -188,38 +260,6 @@ BRep_ImplicitTool::Projection BRep_ImplicitTool::Project(
         answer.SetCoord(row + 1, answer.Coord(row + 1) + h[size_t(row)][size_t(col)] * v.Coord(col + 1));
     return answer;
   };
-  const auto admissibleBracket = [&](const gp_Pnt& a, const gp_Pnt& b)
-  {
-    if (!IsInDomain(f, a) || !IsInDomain(f, b))
-      return false;
-    // Endpoint checks suffice for convex boxes, cylinders and patch halfspaces. Closed
-    // exclusion boxes also require a segment test, so a thin removed region
-    // cannot hide between admissible endpoints.
-    const auto inverse = placement(f).Inverted();
-    const auto localA = a.Transformed(inverse), localB = b.Transformed(inverse);
-    for (const auto& box : data.ExcludedDomains())
-    {
-      double low = 0, high = 1;
-      for (int axis = 1; axis <= 3 && low <= high; ++axis)
-      {
-        const double d = localB.Coord(axis) - localA.Coord(axis);
-        if (d == 0)
-        {
-          if (localA.Coord(axis) < box[0].Coord(axis) || localA.Coord(axis) > box[1].Coord(axis))
-            high = -1;
-        }
-        else
-        {
-          double first = (box[0].Coord(axis) - localA.Coord(axis)) / d;
-          double last = (box[1].Coord(axis) - localA.Coord(axis)) / d;
-          if (first > last) std::swap(first, last);
-          low = std::max(low, first); high = std::min(high, last);
-        }
-      }
-      if (low <= high) return false;
-    }
-    return true;
-  };
   double lambda = 0;
   for (int iteration = 0; iteration <= maximumIterations; ++iteration)
   {
@@ -259,7 +299,7 @@ BRep_ImplicitTool::Projection BRep_ImplicitTool::Project(
         result.Reason = "unresolved_bracket";
         return result;
       }
-      if (!admissibleBracket(first, last))
+      if (!admissibleBracket(f, first, last))
       {
         result.Reason = "outside_domain";
         return result;
@@ -388,6 +428,7 @@ std::vector<BRep_ImplicitTool::RayHit> BRep_ImplicitTool::IntersectRay(const Top
     if (minimum > maximum)
       return {};
   }
+  const bool masked = dynamic_cast<const BRep_TImplicitRegion*>(&data) != nullptr;
   std::vector<RayHit> hits;
   auto                point  = [&](double t) { return origin.Translated(unit * t); };
   auto                append = [&](double t, double width) {
@@ -415,7 +456,14 @@ std::vector<BRep_ImplicitTool::RayHit> BRep_ImplicitTool::IntersectRay(const Top
     else if (previousValue != 0 && std::signbit(value) != std::signbit(previousValue))
     {
       double low = previous, high = current, lowValue = previousValue;
-      for (int k = 0; k < 100 && high - low > tolerance; ++k)
+      // A midpoint can be inside the carrier even though the only root
+      // lies just outside. A restricted face requires an entire admissible
+      // bracket. Refine ambiguous brackets and omit unwitnessed hits.
+      const auto resolved = [&]() {
+        return high - low <= tolerance
+               && (!masked || admissibleBracket(f, point(low), point(high)));
+      };
+      for (int k = 0; k < 100 && high > low && !resolved(); ++k)
       {
         double mid = low + (high - low) * 0.5;
         if (mid == low || mid == high)
@@ -433,7 +481,8 @@ std::vector<BRep_ImplicitTool::RayHit> BRep_ImplicitTool::IntersectRay(const Top
       }
       if (high - low > tolerance)
         throw Standard_DomainError("Implicit ray cannot reach requested geometric tolerance");
-      append(low + (high - low) * 0.5, high - low);
+      if (resolved())
+        append(low + (high - low) * 0.5, high - low);
     }
     previous      = current;
     previousValue = value;

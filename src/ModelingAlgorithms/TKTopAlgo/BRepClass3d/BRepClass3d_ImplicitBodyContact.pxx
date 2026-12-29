@@ -1,0 +1,218 @@
+// Copyright (c) 2026 Kavin Teenakul
+// SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
+#ifndef _BRepClass3d_ImplicitBodyContact_HeaderFile
+#define _BRepClass3d_ImplicitBodyContact_HeaderFile
+
+#include "BRepClass3d_ImplicitTrimInternal.pxx"
+
+namespace BRepClass3d_Body::Contact
+{
+using BRepClass3d_Trim::Eps;
+using BRepClass3d_Trim::Triangle;
+
+// The constructed axes below are proposals. Accept only strict separating
+// signs for the actual stored coordinates. The envelope includes subtraction
+// of input coordinates and the subsequent dot or scalar triple products.
+// Near cancellation costs a refusal, never an epsilon-based weld.
+inline bool positive(const gp_Vec& a, const gp_Vec& b)
+{
+  const auto sum = std::abs(a.X() * b.X()) + std::abs(a.Y() * b.Y()) + std::abs(a.Z() * b.Z());
+  return a.Dot(b) > 64 * Eps * sum + 128 * std::numeric_limits<double>::min();
+}
+
+inline bool turn(const gp_Vec& a, const gp_Vec& b, const gp_Vec& c)
+{
+  const auto term = [&](int i, int j, int k) {
+    return std::abs(c.Coord(i))
+           * (std::abs(a.Coord(j) * b.Coord(k)) + std::abs(a.Coord(k) * b.Coord(j)));
+  };
+  return a.Crossed(b).Dot(c) > 128 * Eps * (term(1, 2, 3) + term(2, 3, 1) + term(3, 1, 2))
+                                 + 256 * std::numeric_limits<double>::min();
+}
+
+inline gp_Vec unit(const gp_Vec& v)
+{
+  const double n = v.Magnitude();
+  return n > 0. && std::isfinite(n) ? v / n : gp_Vec();
+}
+
+using Points = std::vector<gp_Pnt>;
+
+// Two triangles incident at just one point are disjoint elsewhere iff
+// the two positive cones of edge directions can be strictly separated.
+// A closest point to 0 on the convex hull of the four normalized signed
+// directions lies on a vertex, an edge midpoint or a triangular facet.
+inline bool vertexOnly(const Points& p, int vertex, const Triangle& a, const Triangle& b)
+{
+  std::array<gp_Vec, 4> d;
+  int                   i = 0;
+  for (int id : a)
+    if (id != vertex)
+      d[i++] = gp_Vec(p[vertex], p[id]);
+  for (int id : b)
+    if (id != vertex)
+      d[i++] = gp_Vec(p[id], p[vertex]);
+  auto test = [&](const gp_Vec& axis) {
+    return positive(axis, d[0]) && positive(axis, d[1]) && positive(axis, d[2])
+           && positive(axis, d[3]);
+  };
+  const std::array<gp_Vec, 4> u = {unit(d[0]), unit(d[1]), unit(d[2]), unit(d[3])};
+  if (test(u[0] + u[1] + u[2] + u[3]))
+    return true;
+  for (int j = 0; j < 4; ++j)
+  {
+    if (test(u[j]))
+      return true;
+    for (int k = 0; k < j; ++k)
+    {
+      if (test(u[j] + u[k]))
+        return true;
+      for (int l = 0; l < k; ++l)
+      {
+        const auto axis = (u[j] - u[l]).Crossed(u[k] - u[l]);
+        if (test(axis) || test(-axis))
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
+inline bool separated(const Points& p, const Triangle& a, const Triangle& b)
+{
+  int shared[3], n = 0, uniqueA = -1, uniqueB = -1;
+  for (int i : a)
+  {
+    if (i == b[0] || i == b[1] || i == b[2])
+      shared[n++] = i;
+    else
+      uniqueA = i;
+  }
+  if (n == 3)
+    return false;
+  if (n == 2)
+  {
+    for (int i : b)
+      if (i != shared[0] && i != shared[1])
+        uniqueB = i;
+    const auto&  origin = p[shared[0]];
+    const gp_Vec edge(origin, p[shared[1]]), v(origin, p[uniqueA]), w(p[uniqueB], origin);
+    const auto   axis = unit(edge.Crossed(v)) + unit(edge.Crossed(w));
+    return turn(edge, v, axis) && turn(edge, w, axis);
+  }
+  if (n == 1)
+    return vertexOnly(p, shared[0], a, b);
+  const auto test = [&](const gp_Vec& axis) {
+    const bool reverse   = axis.Dot(gp_Vec(p[a[0]], p[b[0]])) < 0;
+    const auto direction = reverse ? -axis : axis;
+    for (int i : a)
+      for (int j : b)
+        if (!positive(direction, gp_Vec(p[i], p[j])))
+          return false;
+    return true;
+  };
+  const auto edges = [&](const Triangle& t) -> std::array<gp_Vec, 3> {
+    return {gp_Vec(p[t[0]], p[t[1]]), gp_Vec(p[t[1]], p[t[2]]), gp_Vec(p[t[2]], p[t[0]])};
+  };
+  const auto u = edges(a), v = edges(b);
+  const auto x = u[0].Crossed(u[1]), y = v[0].Crossed(v[1]);
+  if (test(x) || test(y))
+    return true;
+  // Include in-plane axes for coplanar caps.
+  for (int i = 0; i < 3; ++i)
+  {
+    if (test(x.Crossed(u[i])) || test(y.Crossed(v[i])))
+      return true;
+    for (int j = 0; j < 3; ++j)
+      if (test(u[i].Crossed(v[j])))
+        return true;
+  }
+  return false;
+}
+
+// The line through the two stored transverse coordinates is exact.
+// Locate the ray's origin ON its specified triangle, even if the axial
+// coordinate of the proposed barycentric point rounded to the wrong
+// side. No other hit may overlap that interval of possible depths.
+struct Ray
+{
+  gp_Pnt      Origin;
+  int         Axis;
+  long double Reach = 0;
+
+  bool misses(const gp_Pnt& low, const gp_Pnt& high) const
+  {
+    const int u = Axis % 3 + 1, v = u % 3 + 1;
+    return static_cast<long double>(high.Coord(Axis)) - Origin.Coord(Axis) < -2 * Reach
+           || low.Coord(u) > Origin.Coord(u) || high.Coord(u) < Origin.Coord(u)
+           || low.Coord(v) > Origin.Coord(v) || high.Coord(v) < Origin.Coord(v);
+  }
+
+  struct Projection
+  {
+    int         Sign  = 0;
+    long double Depth = 0, Area = 0, Error = 0;
+  };
+
+  bool project(const Points& points, const Triangle& t, Projection& hit) const
+  {
+    const int  u = Axis % 3 + 1, v = u % 3 + 1;
+    const auto relative = [&](int id, int d) {
+      return static_cast<long double>(points[id].Coord(d)) - Origin.Coord(d);
+    };
+    constexpr auto floor     = 256 * std::numeric_limits<double>::min();
+    bool           uncertain = false;
+    for (int j = 0; j < 3; ++j)
+    {
+      const auto a = t[j], b = t[(j + 1) % 3];
+      const auto x     = relative(a, u) * relative(b, v);
+      const auto y     = relative(a, v) * relative(b, u);
+      const auto z     = relative(t[(j + 2) % 3], Axis);
+      const auto denom = std::abs(x) + std::abs(y);
+      if (std::abs(x - y) <= 128 * Eps * denom + floor)
+      {
+        uncertain = true;
+        continue;
+      }
+      const int s = x > y ? 1 : -1;
+      if (hit.Sign != 0 && s != hit.Sign)
+      {
+        hit.Sign = 0;
+        return true;
+      }
+      hit.Sign = s;
+      hit.Area += std::abs(x - y);
+      hit.Depth += (x - y) * z;
+      hit.Error += 256 * Eps * denom * std::abs(z) + floor * (1 + std::abs(z));
+    }
+    return !uncertain && std::isfinite(hit.Area) && std::isfinite(hit.Depth)
+           && std::isfinite(hit.Error);
+  }
+
+  bool start(const Points& points, const Triangle& t, int side)
+  {
+    Projection hit;
+    if (!project(points, t, hit) || hit.Sign != side || !hit.Sign)
+      return false;
+    // Each accepted projected subarea exceeds its roundoff envelope.
+    // A factor of two covers their sum and the division in either direction.
+    Reach = 2 * (std::abs(hit.Depth) + hit.Error) / hit.Area;
+    return std::isfinite(Reach);
+  }
+
+  bool crossing(const Points& points, const Triangle& t, int& winding) const
+  {
+    Projection hit;
+    if (!project(points, t, hit))
+      return false;
+    if (!hit.Sign)
+      return true;
+    if (std::abs(hit.Depth) <= hit.Error + 2 * Reach * hit.Area)
+      return false;
+    if (hit.Sign * hit.Depth > 0)
+      winding += hit.Sign;
+    return true;
+  }
+};
+} // namespace BRepClass3d_Body::Contact
+#endif

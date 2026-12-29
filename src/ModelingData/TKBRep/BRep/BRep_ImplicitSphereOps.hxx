@@ -3,6 +3,7 @@
 #ifndef _BRep_ImplicitSphereOps_HeaderFile
 #define _BRep_ImplicitSphereOps_HeaderFile
 #include <TopoDS_Face.hxx>
+#include <TopoDS_Vertex.hxx>
 #include <TopoDS_Compound.hxx>
 #include <Poly_Triangulation.hxx>
 #include <gp_Pln.hxx>
@@ -15,6 +16,13 @@
 class BRep_ImplicitSphereOps
 {
 public:
+  enum class Contact { Separate, Contained, Crossing, ExternalTangent, InternalTangent,
+                       Coincident, Ambiguous };
+  //! Exact tangency requires a lossless placed center and radius. Test
+  //! squared equality before rounding the center distance or radius sum.
+  //! Other separations inside the uncertainty band remain ambiguous.
+  Standard_EXPORT static Contact ClassifyContact(const TopoDS_Face&, const TopoDS_Face&);
+
   enum class Operation
   {
     Common,
@@ -28,6 +36,19 @@ public:
     std::vector<TopoDS_Face> Faces;
     std::vector<int>         Sources; //!< 0 = left operand, 1 = right operand.
   };
+
+  struct TangentResult
+  {
+    Result        Region;
+    TopoDS_Vertex ContactPoint; //!< Operand contact, separate from regularized faces.
+    Contact       Kind;
+  };
+
+  //! Regularized boundary for proven point contact. Two touching faces may
+  //! form a non-manifold boundary. No sewing or solid validity is implied.
+  Standard_EXPORT static TangentResult TangentBoolean(const TopoDS_Face&,
+                                                       const TopoDS_Face&,
+                                                       Operation);
 
   struct Mesh
   {

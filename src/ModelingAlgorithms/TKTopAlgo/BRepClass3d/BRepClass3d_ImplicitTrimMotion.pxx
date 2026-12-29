@@ -1,0 +1,155 @@
+// Copyright (c) 2026 Kavin Teenakul
+// SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
+#ifndef _BRepClass3d_ImplicitTrimMotion_HeaderFile
+#define _BRepClass3d_ImplicitTrimMotion_HeaderFile
+#include "BRepClass3d_ImplicitTrimInternal.pxx"
+
+namespace BRepClass3d_Trim
+{
+struct CoverBudget
+{
+  size_t Limit, Tests = 0, Stored = 0;
+
+  void visit()
+  {
+    if (++Tests % 1024 == 0)
+      Work::Checkpoint();
+    check(Tests <= Limit * 32, "component_cover_budget", Trim::Status::Budget);
+  }
+
+  void insert() { check(++Stored <= Limit, "component_storage_budget", Trim::Status::Budget); }
+};
+
+// Index the terminal tetrahedra, including those with no reference
+// triangle. A moving mathematical zero could still enter such a cell.
+// This index is needed only if two sheets claim the same coarse cell.
+class MotionIndex
+{
+  using Box = Reference::MotionCell;
+
+  struct Node
+  {
+    Box    Bounds;
+    size_t Begin, End, Left = 0, Right = 0;
+  };
+
+  std::vector<Box>& Cells;
+  std::vector<Node> Nodes;
+  CoverBudget&      WorkLimit;
+
+  size_t build(size_t begin, size_t end)
+  {
+    Work::Checkpoint();
+    Node  node{Cells[begin], begin, end};
+    auto& box = node.Bounds;
+    for (size_t i = begin + 1; i < end; ++i)
+    {
+      if ((i & 4095) == 0)
+        Work::Checkpoint();
+      const auto& cell = Cells[i];
+      for (int j = 1; j <= 3; ++j)
+      {
+        box.Low.SetCoord(j, std::min(box.Low.Coord(j), cell.Low.Coord(j)));
+        box.High.SetCoord(j, std::max(box.High.Coord(j), cell.High.Coord(j)));
+      }
+      box.Speed = std::max(box.Speed, cell.Speed);
+    }
+    const size_t id = Nodes.size();
+    Nodes.push_back(node);
+    if (end - begin > 8)
+    {
+      const auto span = box.High - box.Low;
+      int        axis = span.Y() > span.X() ? 2 : 1;
+      if (span.Z() > span.Coord(axis))
+        axis = 3;
+      const auto middle = begin + (end - begin) / 2;
+      auto       center = [axis](const Box& cell) {
+        return cell.Low.Coord(axis) + cell.High.Coord(axis);
+      };
+      std::nth_element(Cells.begin() + begin,
+                       Cells.begin() + middle,
+                       Cells.begin() + end,
+                       [&](const Box& a, const Box& b) { return center(a) < center(b); });
+      const auto left  = build(begin, middle);
+      const auto right = build(middle, end);
+      Nodes[id].Left   = left;
+      Nodes[id].Right  = right;
+    }
+    return id;
+  }
+
+  bool safe(const Box& box, const Box& query) const
+  {
+    WorkLimit.visit();
+    if (box.Speed <= query.Speed)
+      return true;
+    for (int j = 1; j <= 3; ++j)
+      if (box.Low.Coord(j) > query.High.Coord(j) || box.High.Coord(j) < query.Low.Coord(j))
+        return true;
+    return false;
+  }
+
+  bool confined(size_t id, const Box& query) const
+  {
+    const auto& node = Nodes[id];
+    if (safe(node.Bounds, query))
+      return true;
+    if (node.Left)
+      return confined(node.Left, query) && confined(node.Right, query);
+    for (size_t i = node.Begin; i < node.End; ++i)
+      if (!safe(Cells[i], query))
+        return false;
+    return true;
+  }
+
+public:
+  MotionIndex(std::vector<Box>& cells, CoverBudget& budget)
+      : Cells(cells),
+        WorkLimit(budget)
+  {
+  }
+
+  // Follow any point in this cell backwards to its reference triangle.
+  // If its speed everywhere in the expanded box is strictly smaller than
+  // the padding, the path cannot exit the box within the unit time interval.
+  // Try a local enclosure, keeping the global bound on inconclusive trials.
+  double distance(const gp_Pnt&                            origin,
+                  const BRep_TImplicitRegion::Cover::Cell& index,
+                  double                                   side,
+                  double                                   global,
+                  double                                   reserve)
+  {
+    gp_Pnt low, high;
+    for (int j = 1; j <= 3; ++j)
+    {
+      const auto a = std::fma(index[j - 1], side, origin.Coord(j));
+      low.SetCoord(j, a);
+      high.SetCoord(j, a + side);
+    }
+    return distance(low, high, side, global, reserve);
+  }
+
+  double distance(const gp_Pnt& low, const gp_Pnt& high, double side, double global, double reserve)
+  {
+    check(!Cells.empty(), "missing_motion_cells");
+    if (Nodes.empty())
+      build(0, Cells.size());
+    for (double d = side / 8.; d < global; d *= 2.)
+    {
+      if (d <= 8 * reserve)
+        continue;
+      Box query;
+      for (int j = 1; j <= 3; ++j)
+      {
+        query.Low.SetCoord(j, low.Coord(j) - d - 4 * reserve);
+        query.High.SetCoord(j, high.Coord(j) + d + 4 * reserve);
+      }
+      query.Speed = d - 8 * reserve;
+      if (confined(0, query))
+        return d;
+    }
+    return global;
+  }
+};
+} // namespace BRepClass3d_Trim
+#endif

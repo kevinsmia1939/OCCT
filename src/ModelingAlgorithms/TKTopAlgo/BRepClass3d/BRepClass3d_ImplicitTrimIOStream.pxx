@@ -1,0 +1,209 @@
+// Copyright (c) 2026 Kavin Teenakul
+// SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
+// Internal to the mixed topology reader and writer. Integers and binary64
+// values have little-endian wire order regardless of the native byte order.
+#include <BRepClass3d_ImplicitTrimIO.hxx>
+#include <BRepClass3d_ImplicitWork.hxx>
+#include <Standard_DomainError.hxx>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <string_view>
+
+namespace BRepClass3d_TrimIO
+{
+using IO   = BRepClass3d_ImplicitTrimIO;
+using Work = BRepClass3d_ImplicitWork;
+using Body = IO::Body;
+using Trim = Body::Trim;
+
+constexpr size_t           MaxFaces   = 65536;
+constexpr size_t           MaxEdges   = 262144;
+constexpr size_t           MaxPoles   = 2000001;
+constexpr size_t           MaxCells   = 8000000;
+constexpr size_t           MaxSources = 65;
+constexpr std::string_view Magic      = "OCCT_IMPLICIT_TRIM 1\n";
+
+inline void require(bool valid, const char* message = "Invalid native trim record")
+{
+  if (!valid)
+    throw Standard_DomainError(message);
+}
+
+static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
+
+// An accidental-corruption check only. Geometric trust requires a separate
+// qualification against live operands even for a record with a valid sum.
+inline std::uint32_t checksum(std::string_view data)
+{
+  std::uint32_t a = 1, b = 0;
+  while (!data.empty())
+  {
+    Work::Checkpoint();
+    const auto block = data.substr(0, 4096);
+    for (unsigned char c : block)
+    {
+      a += c;
+      b += a;
+    }
+    a %= 65521;
+    b %= 65521;
+    data.remove_prefix(block.size());
+  }
+  return (b << 16) | a;
+}
+
+struct Writer
+{
+  std::string Bytes;
+
+  void raw(std::string_view data)
+  {
+    require(data.size() <= IO::MaximumBytes - Bytes.size(), "Native trim record too large");
+    Bytes.append(data);
+  }
+
+  template <typename T>
+  void word(T value)
+  {
+    char bytes[sizeof(T)];
+    for (size_t i = 0; i < sizeof(T); ++i)
+      bytes[i] = static_cast<char>(value >> (8 * i));
+    raw({bytes, sizeof(bytes)});
+  }
+
+  void count(size_t n, size_t max)
+  {
+    require(n <= max && n <= UINT32_MAX, "Native trim size or index exceeds limit");
+    word(static_cast<std::uint32_t>(n));
+  }
+
+  void flag(bool value) { count(value ? 1 : 0, 1); }
+
+  void index(int i, size_t n)
+  {
+    require(i >= 0 && size_t(i) < n, "Invalid native topology reference");
+    count(i, n);
+  }
+
+  void integer(int value) { word(static_cast<std::uint32_t>(value)); }
+
+  void real(double x)
+  {
+    require(std::isfinite(x) && std::abs(x) < 1.e100, "Non-finite or out-of-range native geometry");
+    std::uint64_t rawValue;
+    if (x == 0.)
+      x = 0.; // Neither sign of zero carries geometric information.
+    std::memcpy(&rawValue, &x, sizeof(x));
+    word(rawValue);
+  }
+
+  template <typename XYZ>
+  void xyz(const XYZ& p)
+  {
+    real(p.X());
+    real(p.Y());
+    real(p.Z());
+  }
+};
+
+struct Reader
+{
+  std::string_view Bytes;
+
+  std::string_view take(size_t n)
+  {
+    require(n <= Bytes.size(), "Truncated native trim record");
+    auto data = Bytes.substr(0, n);
+    Bytes.remove_prefix(n);
+    return data;
+  }
+
+  template <typename T>
+  T word()
+  {
+    const auto data  = take(sizeof(T));
+    T          value = 0;
+    for (size_t i = 0; i < sizeof(T); ++i)
+      value |= T(static_cast<unsigned char>(data[i])) << (8 * i);
+    return value;
+  }
+
+  int count(size_t max, size_t minimumBytes = 0)
+  {
+    auto n = word<std::uint32_t>();
+    require(n <= max && n <= INT32_MAX && (!minimumBytes || n <= Bytes.size() / minimumBytes),
+            "Native trim count exceeds limit or available data");
+    return static_cast<int>(n);
+  }
+
+  bool flag() { return count(1) != 0; }
+
+  int index(size_t n)
+  {
+    require(n > 0, "Reference to empty native topology");
+    return count(n - 1);
+  }
+
+  int integer()
+  {
+    const auto x = word<std::uint32_t>();
+    return x <= INT32_MAX ? int(x) : -1 - int(UINT32_MAX - x);
+  }
+
+  double real()
+  {
+    const auto bits = word<std::uint64_t>();
+    double     value;
+    std::memcpy(&value, &bits, sizeof(value));
+    require(std::isfinite(value) && std::abs(value) < 1.e100,
+            "Non-finite or out-of-range stored geometry");
+    return value;
+  }
+
+  double positive()
+  {
+    const double x = real();
+    require(x > 0.);
+    return x;
+  }
+
+  double tolerance()
+  {
+    const auto t = positive();
+    require(t <= .1, "Unsupported native trim tolerance");
+    return t;
+  }
+
+  gp_Pnt point()
+  {
+    const double x = real(), y = real(), z = real();
+    return {x, y, z};
+  }
+
+  gp_Dir direction()
+  {
+    const auto v = point().XYZ();
+    require(std::abs(v.SquareModulus() - 1.) <= 1.e-12, "Invalid stored direction");
+    return gp_Dir(v);
+  }
+};
+
+inline std::string readRecord(std::istream& stream)
+{
+  std::string data;
+  char        chunk[16384];
+  while (stream.good())
+  {
+    Work::Checkpoint();
+    stream.read(chunk, sizeof(chunk));
+    const auto size = size_t(stream.gcount());
+    require(size <= IO::MaximumBytes - data.size(), "Native trim record too large");
+    data.append(chunk, size);
+  }
+  require(stream.eof() && !stream.bad(), "Native trim read failure");
+  return data;
+}
+} // namespace BRepClass3d_TrimIO

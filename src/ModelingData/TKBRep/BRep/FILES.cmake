@@ -2,6 +2,8 @@
 set(OCCT_BRep_FILES_LOCATION "${CMAKE_CURRENT_LIST_DIR}")
 
 set(OCCT_BRep_FILES
+  BRep_TImplicitRegion.hxx
+  BRep_TImplicitRegion.cxx
   BRep_ImplicitCylinderCaps.cxx
   BRep_TImplicitCylinderPatch.hxx
   BRep_TImplicitCylinderPatch.cxx

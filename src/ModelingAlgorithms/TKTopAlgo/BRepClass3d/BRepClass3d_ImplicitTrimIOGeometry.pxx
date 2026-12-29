@@ -1,0 +1,255 @@
+// Copyright (c) 2026 Kavin Teenakul
+// SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
+// Analytic geometry used by the mixed builder. No general shape deserializer.
+#include "BRepClass3d_ImplicitTrimIOStream.pxx"
+#include <BRep_ImplicitIO.hxx>
+#include <BRep_Builder.hxx>
+#include <BRep_TImplicitRegion.hxx>
+#include <BRep_Tool.hxx>
+#include <Geom_ConicalSurface.hxx>
+#include <Geom_CylindricalSurface.hxx>
+#include <Geom_ImplicitGyroid.hxx>
+#include <Geom_ImplicitSphere.hxx>
+#include <Geom_Plane.hxx>
+#include <Geom_SphericalSurface.hxx>
+#include <sstream>
+
+namespace BRepClass3d_TrimIO
+{
+using Region  = BRep_TImplicitRegion;
+using Support = Region::Support;
+using Surface = occ::handle<Geom_Surface>;
+
+inline void axes(Writer& out, const gp_Ax3& frame)
+{
+  out.xyz(frame.Location());
+  out.xyz(frame.Direction());
+  out.xyz(frame.XDirection());
+  out.flag(frame.Direct());
+}
+
+inline gp_Ax3 axes(Reader& in)
+{
+  const auto   origin = in.point();
+  const gp_Dir normal = in.direction(), x = in.direction();
+  require(std::abs(normal.Dot(x)) < 1.e-12, "Non-orthogonal native support");
+  gp_Ax3 frame(origin, normal, x);
+  if (!in.flag())
+    frame.YReverse();
+  return frame;
+}
+
+inline gp_Ax2 directAxes(Reader& in)
+{
+  const auto frame = axes(in);
+  require(frame.Direct());
+  return frame.Ax2();
+}
+
+inline void surface(Writer& out, const TopoDS_Face& face)
+{
+  TopLoc_Location loc;
+  const auto&     s = BRep_Tool::Surface(face, loc);
+  require(!s.IsNull() && loc.IsIdentity(), "Unexpected stored chart location");
+  if (typeid(*s) == typeid(Geom_Plane))
+  {
+    out.count(0, 3);
+    axes(out, static_cast<const Geom_Plane&>(*s).Position());
+  }
+  else if (typeid(*s) == typeid(Geom_SphericalSurface))
+  {
+    const auto& ball = static_cast<const Geom_SphericalSurface&>(*s);
+    out.count(1, 3);
+    axes(out, ball.Position());
+    out.real(ball.Radius());
+  }
+  else if (typeid(*s) == typeid(Geom_CylindricalSurface))
+  {
+    const auto& cylinder = static_cast<const Geom_CylindricalSurface&>(*s);
+    out.count(2, 3);
+    axes(out, cylinder.Position());
+    out.real(cylinder.Radius());
+  }
+  else if (typeid(*s) == typeid(Geom_ConicalSurface))
+  {
+    const auto& cone = static_cast<const Geom_ConicalSurface&>(*s);
+    out.count(3, 3);
+    axes(out, cone.Position());
+    out.real(cone.RefRadius());
+    out.real(cone.SemiAngle());
+  }
+  else
+    throw Standard_DomainError("Unsupported native trim surface");
+}
+
+inline Surface surface(Reader& in)
+{
+  const int  type  = in.count(3);
+  const auto frame = axes(in);
+  if (type == 0)
+    return new Geom_Plane(frame);
+  const double radius = in.positive();
+  if (type == 1)
+    return new Geom_SphericalSurface(frame, radius);
+  if (type == 2)
+    return new Geom_CylindricalSurface(frame, radius);
+  const double angle = in.real();
+  require(std::abs(angle) > gp::Resolution() && std::abs(angle) < std::acos(-1.) * .5);
+  return new Geom_ConicalSurface(frame, angle, radius);
+}
+
+inline bool sameTransform(const gp_Trsf& a, const gp_Trsf& b)
+{
+  for (int i = 1; i <= 3; ++i)
+    for (int j = 1; j <= 4; ++j)
+      if (a.Value(i, j) != b.Value(i, j))
+        return false;
+  return true;
+}
+
+inline bool sameField(const Geom_ImplicitField& a, const Geom_ImplicitField& b)
+{
+  if (typeid(a) != typeid(b))
+    return false;
+  if (typeid(a) == typeid(Geom_ImplicitGyroid))
+  {
+    const auto& g = static_cast<const Geom_ImplicitGyroid&>(a);
+    const auto& h = static_cast<const Geom_ImplicitGyroid&>(b);
+    return g.Period() == h.Period() && g.IsoValue() == h.IsoValue();
+  }
+  if (typeid(a) == typeid(Geom_ImplicitSphere))
+  {
+    const auto& s = static_cast<const Geom_ImplicitSphere&>(a);
+    const auto& t = static_cast<const Geom_ImplicitSphere&>(b);
+    return s.Radius() == t.Radius() && s.Center().IsEqual(t.Center(), 0.);
+  }
+  return false;
+}
+
+struct Source
+{
+  occ::handle<BRep_TImplicitFace> Data;
+  TopLoc_Location                 Global, Local;
+  size_t                          Cells = 0;
+
+  Source(const TopoDS_Face& field, bool shared)
+      : Data(occ::down_cast<BRep_TImplicitFace>(field.TShape()))
+  {
+    require(!Data.IsNull() && typeid(*Data) == typeid(BRep_TImplicitFace)
+              && Data->ExcludedDomains().empty() && field.Orientation() == TopAbs_FORWARD,
+            "Expected an unrestricted implicit source");
+    if (shared)
+    {
+      Global = field.Location();
+      require(std::abs(Global.Transformation().ScaleFactor() - 1.) < 1.e-12);
+      Local = Data->Location();
+    }
+    else
+      Local = field.Location() * Data->Location();
+  }
+
+  void write(Writer& out, const TopoDS_Face& face)
+  {
+    const auto data = occ::down_cast<Region>(face.TShape());
+    require(!data.IsNull() && typeid(*data) == typeid(Region)
+              && sameField(*data->Field(), *Data->Field())
+              && data->Minimum().IsEqual(Data->Minimum(), 0.)
+              && data->Maximum().IsEqual(Data->Maximum(), 0.)
+              && sameTransform(data->FieldToConstruction(), Local.Transformation())
+              && sameTransform(data->Location().Transformation(), Local.Transformation()),
+            "Inconsistent native field restriction");
+    out.count(data->Supports().size(), MaxSources);
+    for (const auto& support : data->Supports())
+    {
+      out.count(size_t(support.Type), 3);
+      axes(out, gp_Ax3(support.Frame));
+      out.real(support.Radius);
+      out.real(support.Slope);
+    }
+    out.count(data->ExcludedDomains().size(), MaxEdges);
+    for (const auto& box : data->ExcludedDomains())
+    {
+      out.xyz(box[0]);
+      out.xyz(box[1]);
+    }
+    const auto& cover = data->Component();
+    out.count(cover.Levels.size(), Region::Cover::MaxLevels);
+    if (cover.Levels.empty())
+      return;
+    out.xyz(cover.Origin);
+    out.real(cover.Step);
+    for (const auto& level : cover.Levels)
+    {
+      out.count(level.size(), MaxCells - Cells);
+      Cells += level.size();
+      for (const auto& cell : level)
+      {
+        Work::Checkpoint();
+        for (int i : cell)
+          out.integer(i);
+      }
+    }
+  }
+
+  void read(Reader& in, double tolerance, TopoDS_Face& face, const TopoDS_Face* reference)
+  {
+    std::vector<Support> supports(in.count(MaxSources, 96));
+    require(!supports.empty());
+    for (auto& support : supports)
+    {
+      support.Type   = static_cast<Support::Kind>(in.count(3));
+      support.Frame  = directAxes(in);
+      support.Radius = in.real();
+      support.Slope  = in.real();
+    }
+    if (reference)
+    {
+      const auto region = occ::down_cast<Region>(reference->TShape());
+      require(!region.IsNull() && region->Supports().size() == supports.size());
+      for (size_t i = 0; i < supports.size(); ++i)
+        supports[i].Frame = region->Supports()[i].Frame;
+    }
+    std::vector<Region::DomainBox> exclusions(in.count(MaxEdges, 48));
+    for (auto& box : exclusions)
+    {
+      box[0] = in.point();
+      box[1] = in.point();
+    }
+    Region::Cover cover;
+    cover.Levels.resize(in.count(Region::Cover::MaxLevels, 4));
+    if (!cover.Levels.empty())
+    {
+      cover.Origin = in.point();
+      cover.Step   = in.positive();
+      for (auto& level : cover.Levels)
+      {
+        level.resize(in.count(MaxCells - Cells, 12));
+        Cells += level.size();
+        for (auto& cell : level)
+        {
+          Work::Checkpoint();
+          for (auto& i : cell)
+          {
+            i = in.integer();
+            require(i >= -INT32_MAX / 2 && i <= INT32_MAX / 2);
+          }
+        }
+        require(std::adjacent_find(level.begin(), level.end(), std::greater_equal<>())
+                  == level.end(),
+                "Repeated or unordered native component cells");
+      }
+    }
+    occ::handle<Region> data = new Region(Data->Field(),
+                                          Data->Minimum(),
+                                          Data->Maximum(),
+                                          tolerance,
+                                          Local.Transformation(),
+                                          supports,
+                                          cover,
+                                          exclusions);
+    data->Location(Local);
+    face.TShape(data);
+    face.Orientation(TopAbs_FORWARD);
+  }
+};
+} // namespace BRepClass3d_TrimIO

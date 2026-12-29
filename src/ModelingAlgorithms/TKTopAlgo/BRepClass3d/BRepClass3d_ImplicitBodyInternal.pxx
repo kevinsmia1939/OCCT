@@ -1,0 +1,61 @@
+// Copyright (c) 2026 Kavin Teenakul
+// SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
+#ifndef _BRepClass3d_ImplicitBodyInternal_HeaderFile
+#define _BRepClass3d_ImplicitBodyInternal_HeaderFile
+
+#include "BRepClass3d_ImplicitTrimInternal.pxx"
+#include <BRepClass3d_ImplicitBody.hxx>
+
+namespace BRepClass3d_Body
+{
+using namespace BRepClass3d_Trim;
+using Body = BRepClass3d_ImplicitBody;
+
+struct Box
+{
+  gp_Pnt Low, High;
+
+  gp_Pnt center() const { return gp_Pnt((Low.XYZ() + High.XYZ()) * .5); }
+
+  Box child(int id) const
+  {
+    auto       cell = *this;
+    const auto mid  = center();
+    for (int j = 1; j <= 3; ++j)
+      ((id & (1 << (j - 1))) ? cell.Low : cell.High).SetCoord(j, mid.Coord(j));
+    return cell;
+  }
+
+  bool overlaps(const Box& other, double pad = 0.) const
+  {
+    for (int j = 1; j <= 3; ++j)
+      if (Low.Coord(j) > other.High.Coord(j) + pad || High.Coord(j) < other.Low.Coord(j) - pad)
+        return false;
+    return true;
+  }
+};
+
+//! A cell contains material of at most one region. Leaves may contain air.
+//! Only the mathematical classifier can decide that a point is IN or ON.
+struct Partition
+{
+  struct Cell
+  {
+    int Region     = -1;
+    int FirstChild = 0;
+  };
+
+  Box               Domain;
+  std::vector<Cell> Cells;
+  int               locate(const gp_Pnt&) const;
+  bool              excludes(int region, const gp_Pnt& p, double distance) const;
+};
+
+//! Qualify the actual oriented graph against the metric reference.
+void shells(const Construction&, const Body::Settings&, Body::Result&);
+//! Prove embeddedness, recompute nesting by crossings and separate owners.
+void enclosures(Construction&, const Body::Settings&, Body::Result&, Partition&);
+//! Verify strict material witnesses and integrate the equations over boxes.
+void material(const Construction&, const Body::Settings&, const Partition&, Body::Result&);
+} // namespace BRepClass3d_Body
+#endif

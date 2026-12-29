@@ -238,3 +238,78 @@ TEST(BRep_ImplicitSphereOps, UnequalSphereClassificationAndPlacedInputs)
   EXPECT_TRUE(data->Location().IsIdentity());
   EXPECT_TRUE(trimmed.Location().IsIdentity());
 }
+
+TEST(BRep_ImplicitSphereOps, DistinguishesExactContactsFromNearMisses)
+{
+  using C = Ops::Contact;
+  const auto a = sphere(gp_Pnt(), 3);
+  const auto b = sphere(gp_Pnt(3, 4, 0), 2);
+  EXPECT_EQ(Ops::ClassifyContact(a, b), C::ExternalTangent);
+  EXPECT_EQ(Ops::ClassifyContact(b, a), C::ExternalTangent);
+  EXPECT_EQ(Ops::ClassifyContact(a, a), C::Coincident);
+  EXPECT_EQ(Ops::ClassifyContact(a, sphere(gp_Pnt(1, 0, 0))), C::InternalTangent);
+  EXPECT_EQ(Ops::ClassifyContact(a, sphere(gp_Pnt(5, 1e-10, 0))), C::Ambiguous);
+  EXPECT_EQ(Ops::ClassifyContact(a, sphere(gp_Pnt(4.95, 0, 0))), C::Ambiguous);
+  EXPECT_EQ(Ops::ClassifyContact(a, sphere(gp_Pnt(4, 0, 0))), C::Crossing);
+  EXPECT_EQ(Ops::ClassifyContact(a, sphere()), C::Contained);
+  EXPECT_EQ(Ops::ClassifyContact(a, sphere(gp_Pnt(6, 0, 0))), C::Separate);
+}
+
+TEST(BRep_ImplicitSphereOps, RegularizedTangentBoundariesKeepSeparateContactVertex)
+{
+  using Op = Ops::Operation;
+  const auto a = sphere(gp_Pnt(), 3);
+  const auto b = sphere(gp_Pnt(3, 4, 0), 2);
+  const auto inner = sphere(gp_Pnt(1, 0, 0), 2);
+  for (const auto op : {Op::Common, Op::Fuse, Op::Cut})
+  {
+    for (bool reverse : {false, true})
+    {
+      const auto external = Ops::TangentBoolean(reverse ? b : a, reverse ? a : b, op);
+      EXPECT_EQ(external.Kind, Ops::Contact::ExternalTangent);
+      EXPECT_LT(BRep_Tool::Pnt(external.ContactPoint).Distance(gp_Pnt(1.8, 2.4, 0)), 1e-12);
+      EXPECT_EQ(external.Region.Faces.size(), op == Op::Common ? 0u : op == Op::Fuse ? 2u : 1u);
+      const auto internal = Ops::TangentBoolean(reverse ? inner : a, reverse ? a : inner, op);
+      EXPECT_EQ(internal.Kind, Ops::Contact::InternalTangent);
+      EXPECT_LT(BRep_Tool::Pnt(internal.ContactPoint).Distance(gp_Pnt(3, 0, 0)), 1e-12);
+      if (op == Op::Cut)
+      {
+        ASSERT_EQ(internal.Region.Faces.size(), reverse ? 0u : 2u);
+        if (!reverse)
+          EXPECT_EQ(internal.Region.Faces[1].Orientation(), TopAbs_REVERSED);
+      }
+      else
+        EXPECT_EQ(internal.Region.Sources, std::vector<int>{int(reverse == (op == Op::Fuse))});
+    }
+    EXPECT_THROW(Ops::TangentBoolean(a, sphere(gp_Pnt(5, 1e-10, 0)), op), Standard_DomainError);
+    EXPECT_THROW(Ops::TangentBoolean(a, a, op), Standard_DomainError);
+  }
+  EXPECT_FALSE(TopoDS_Iterator(a).More());
+  EXPECT_FALSE(TopoDS_Iterator(b).More());
+}
+
+TEST(BRep_ImplicitSphereOps, Binary64TangenciesAndLostPlacementBits)
+{
+  using C = Ops::Contact;
+  const double bit = std::ldexp(1.,-40);
+  const auto a = sphere(gp_Pnt(-1.,bit,0.),1.+bit);
+  const auto b = sphere(gp_Pnt(2.,bit,0.),2.-bit);
+  EXPECT_EQ(Ops::ClassifyContact(a,b),C::ExternalTangent);
+  EXPECT_EQ(Ops::ClassifyContact(b,a),C::ExternalTangent);
+  const auto contact = Ops::TangentBoolean(a,b,Ops::Operation::Common);
+  EXPECT_LE(BRep_Tool::Pnt(contact.ContactPoint).Distance(gp_Pnt(bit,bit,0.)),1.e-14);
+  EXPECT_EQ(Ops::ClassifyContact(a,sphere(gp_Pnt(0.,bit,0.),bit)),C::InternalTangent);
+  const auto origin = sphere(gp_Pnt(),3.);
+  const auto tiny = std::numeric_limits<double>::denorm_min();
+  // Squaring this vertical offset underflows even though the spheres miss.
+  EXPECT_EQ(Ops::ClassifyContact(origin,sphere(gp_Pnt(5.,tiny,0.),2.)),C::Ambiguous);
+  EXPECT_EQ(Ops::ClassifyContact(origin,sphere(gp_Pnt(5.,0.,0.),
+                          std::nextafter(2.,3.))),C::Ambiguous);
+  // A rounded placement cannot be used to manufacture a tangent vertex.
+  auto moved = sphere(gp_Pnt(5.,0.,0.),2.);
+  gp_Trsf t;
+  t.SetTranslation(gp_Vec(std::ldexp(1.,-55),0.,0.));
+  moved.Move(TopLoc_Location(t));
+  EXPECT_EQ(Ops::ClassifyContact(origin,moved),C::Ambiguous);
+  EXPECT_THROW(Ops::TangentBoolean(origin,moved,Ops::Operation::Common),Standard_DomainError);
+}
