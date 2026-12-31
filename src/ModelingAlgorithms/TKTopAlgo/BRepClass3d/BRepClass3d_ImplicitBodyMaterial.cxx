@@ -7,6 +7,7 @@
 #include <ElSLib.hxx>
 #include <Geom2d_BSplineCurve.hxx>
 #include <GeomAdaptor_Surface.hxx>
+#include <Geom_ImplicitGyroid.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
 #include <gp_Cone.hxx>
@@ -256,13 +257,13 @@ long double measure(const Box& box)
 // by parallel halfspaces. The upper bound for an intersection is the
 // smallest of the upper volumes. The union bound on their complements
 // gives the lower volume. This does not assume independent cuts.
-Amount integrate(const Input& input, const Box& box)
+Amount integrate(const Input& input, const Box& box, int equations)
 {
   const auto   p = box.center();
   const gp_Vec span(box.Low, box.High);
   const double r   = .5 * span.Magnitude() + 4 * input.Reserve;
   double       low = 1., high = 1.;
-  for (int i = 0; i < input.Count(); ++i)
+  for (int i = 0; i < equations; ++i)
   {
     if (input.ignored(i))
       continue;
@@ -310,6 +311,7 @@ struct VolumeCell
   Amount Range;
   int    Region;
   int    Depth;
+  size_t Copies;
 
   bool operator<(const VolumeCell& other) const { return Range.width() < other.Range.width(); }
 };
@@ -323,6 +325,8 @@ struct Integrator
   std::priority_queue<VolumeCell> Queue;
   std::vector<Amount>             Regions;
   Amount                          Total;
+  int                             Equations;
+  bool                            Congruent = false;
 
   Integrator(const Input&          input,
              const Body::Settings& limits,
@@ -332,16 +336,118 @@ struct Integrator
         Limits(limits),
         Owners(owners),
         Out(out),
-        Regions(out.Solids.size())
+        Regions(out.Solids.size()),
+        Equations(input.Count())
   {
   }
 
-  void visit(const Box& box, int depth, int id, int region)
+  void charge()
   {
     Work::Checkpoint();
     check(++Out.VolumeCells <= Limits.MaximumVolumeCells,
           "body_volume_budget",
           Trim::Status::Budget);
+  }
+
+  // Clip ownership leaves to this period. Work only with positive-volume
+  // intersections, retaining the independent check on unassigned cells.
+  using Piece = std::pair<Box, int>;
+
+  void clip(const Box& domain, int id, const Box& tile, std::vector<Piece>& pieces)
+  {
+    Box part = tile;
+    for (int j = 1; j <= 3; ++j)
+    {
+      part.Low.SetCoord(j, std::max(domain.Low.Coord(j), tile.Low.Coord(j)));
+      part.High.SetCoord(j, std::min(domain.High.Coord(j), tile.High.Coord(j)));
+      if (part.High.Coord(j) <= part.Low.Coord(j))
+        return;
+    }
+    charge();
+    const auto& cell = Owners.Cells[id];
+    if (!cell.FirstChild)
+      pieces.emplace_back(part, cell.Region);
+    else
+      for (int i = 0; i < 8; ++i)
+        clip(domain.child(i), cell.FirstChild + i, tile, pieces);
+  }
+
+  bool periodic()
+  {
+    const auto&  count  = Source.Periods;
+    const size_t copies = size_t(count[0]) * count[1] * count[2];
+    if (copies <= 1)
+      return false;
+    const auto&  g = static_cast<const Geom_ImplicitGyroid&>(*Source.Functions[0].Field);
+    const double p = g.Period();
+    const Box    unit{gp_Pnt(), gp_Pnt(p, p, p)};
+    // All supports are exactly the six walls of the integration domain.
+    // Repeated periods have identical integrals, including for a translated
+    // carrier, but the per-solid partition need not repeat.
+    if (Regions.size() == 1)
+    {
+      check(Owners.Cells.size() == 1 && Owners.Cells.front().Region == 0,
+            "periodic_material_region");
+      Equations = 1;
+      visit(unit, 0, -1, 0, copies);
+      return true;
+    }
+
+    if (std::abs(g.IsoValue()) > std::sqrt(2.))
+    {
+      // The certified reflected patches are isometric, one closed sheet
+      // per eligible quarter cube. Only split a common integral across
+      // separate islands after every shell has passed its ownership audit.
+      check(Regions.size() == 8 * copies && Out.Shells.size() == Regions.size(),
+            "periodic_island_ownership");
+      Congruent = true;
+      Equations = 1;
+      visit(unit, 0, -1, 0, copies);
+      return true;
+    }
+
+    std::array<std::vector<double>, 3> grid;
+    for (int a = 0; a < 3; ++a)
+    {
+      const double first = .5 * std::round(2 * (Source.Low.Coord(a + 1) / p));
+      for (int i = 0; i <= count[a]; ++i)
+      {
+        const double x = (first + i) * p;
+        if (std::fma(-(first + i), p, x) != 0.)
+          return false; // Fall back to the full partition for inexact cuts.
+        grid[a].push_back(x);
+      }
+    }
+    Equations = 1;
+    std::vector<size_t> weights(Regions.size());
+    std::vector<Piece>  pieces;
+    for (int i = 0; i < count[0]; ++i)
+      for (int j = 0; j < count[1]; ++j)
+        for (int k = 0; k < count[2]; ++k)
+        {
+          const Box tile{gp_Pnt(grid[0][i], grid[1][j], grid[2][k]),
+                         gp_Pnt(grid[0][i + 1], grid[1][j + 1], grid[2][k + 1])};
+          pieces.clear();
+          clip(Owners.Domain, 0, tile, pieces);
+          check(!pieces.empty(), "periodic_unassigned_tile");
+          const int owner = pieces.front().second;
+          if (owner >= 0 && std::all_of(pieces.begin(), pieces.end(), [&](const Piece& piece) {
+                return piece.second == owner;
+              }))
+            ++weights[owner];
+          else
+            for (const auto& part : pieces)
+              visit(part.first, 0, -1, part.second);
+        }
+    for (int r = 0; r < int(weights.size()); ++r)
+      if (weights[r])
+        visit(unit, 0, -1, r, weights[r]);
+    return true;
+  }
+
+  void visit(const Box& box, int depth, int id, int region, size_t copies = 1)
+  {
+    charge();
     if (id >= 0)
     {
       const auto cell = Owners.Cells[id];
@@ -356,14 +462,18 @@ struct Integrator
     // Integrate the whole domain, including every box certified as empty
     // by the shell partition. No winding decision may suppress a positive
     // analytical lower bound, or remove uncertainty from the global sum.
-    const auto amount = integrate(Source, box);
+    auto amount = integrate(Source, box, Equations);
+    // Scale both endpoints before prioritizing cells and testing the
+    // absolute interval width requested for the entire model.
+    amount.Low *= copies;
+    amount.High *= copies;
     Total.add(amount, 1);
     if (region >= 0)
       Regions[region].add(amount, 1);
     else
       check(amount.Low == 0., "body_unassigned_material");
     if (amount.width() > 0. && depth < 24 && box.Low.Distance(box.High) > 32 * Source.Reserve)
-      Queue.push({box, amount, region, depth});
+      Queue.push({box, amount, region, depth, copies});
   }
 
   void run()
@@ -374,7 +484,8 @@ struct Integrator
     check(std::isfinite(Out.VolumeTolerance) && Out.VolumeTolerance > 0.,
           "body_volume_tolerance",
           Trim::Status::Precision);
-    visit(Owners.Domain, 0, 0, -1);
+    if (!periodic())
+      visit(Owners.Domain, 0, 0, -1);
     // Leave room for final outward rounding of all component intervals.
     while (Total.width() > .998L * Out.VolumeTolerance)
     {
@@ -386,9 +497,14 @@ struct Integrator
       if (cell.Region >= 0)
         Regions[cell.Region].add(cell.Range, -1);
       for (int i = 0; i < 8; ++i)
-        visit(cell.Bounds.child(i), cell.Depth + 1, -1, cell.Region);
+        visit(cell.Bounds.child(i), cell.Depth + 1, -1, cell.Region, cell.Copies);
     }
 
+    if (Congruent)
+    {
+      const Amount part{Total.Low / Regions.size(), Total.High / Regions.size()};
+      std::fill(Regions.begin(), Regions.end(), part);
+    }
     long double       lower = 0., upper = 0.;
     const long double unit     = std::numeric_limits<long double>::epsilon();
     const auto        roundoff = (16384 * Eps + 64 * unit * Out.VolumeCells) * domain;

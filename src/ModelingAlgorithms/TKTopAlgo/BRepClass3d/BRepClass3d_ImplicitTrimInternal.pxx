@@ -89,6 +89,7 @@ struct Input
   std::vector<Equation> Functions;       //!< Field, carrier constraints, then auxiliary cuts.
   gp_Trsf               FieldTransform;
   gp_Pnt                Low, High;
+  std::array<int, 3>    Periods{}; //!< Exact whole-period gyroid box, or zeros.
   int                   OuterRound = -1; //!< Function index of the outer curved support, if any.
   std::vector<int>      ChartStarts; //!< First auxiliary equation of each curved support, else -1.
   bool                  Negative = true;
@@ -146,6 +147,10 @@ struct Construction
 };
 
 Input     read(const TopoDS_Face&, const TopoDS_Solid&, bool, const Trim::Settings&);
+inline int quarterSine(int i) { return i % 4 < 2 ? 1 : -1; }
+inline int quarterCosine(int i) { return (i + 1) % 4 < 2 ? 1 : -1; }
+Reference periodicGyroid(const Input&, const Trim::Settings&, Trim::Result&);
+Reference periodicLevel(const Input&, const Trim::Settings&, Trim::Result&);
 Reference subdivide(const Input&, const Trim::Settings&, Trim::Result&);
 void      connect(Reference&, const Trim::Settings&);
 std::vector<BRep_TImplicitRegion::Cover> separate(const Input&,

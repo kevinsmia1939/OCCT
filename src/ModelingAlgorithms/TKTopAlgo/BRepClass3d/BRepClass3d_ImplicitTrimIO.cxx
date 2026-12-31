@@ -470,11 +470,14 @@ BRepClass3d_ImplicitBody::Result BRepClass3d_ImplicitTrimIO::Build(const TopoDS_
 {
   using namespace BRepClass3d_TrimIO;
   reused = false;
-  Body::Result fresh;
-  if (material)
-    fresh = Body::Build(left, right, op, settings);
-  else
-    fresh.Boundary = Trim::Build(left, right, op, settings.Boundary);
+  const auto construct = [&](const Body::Settings& options) {
+    if (material)
+      return Body::Build(left, right, op, options);
+    Body::Result result;
+    result.Boundary = Trim::Build(left, right, op, options.Boundary);
+    return result;
+  };
+  auto fresh = construct(settings);
   if (!record || !fresh.Boundary.IsDone() || (material && !fresh.IsValidated()))
     return fresh;
 
@@ -483,8 +486,29 @@ BRepClass3d_ImplicitBody::Result BRepClass3d_ImplicitTrimIO::Build(const TopoDS_
   const auto& carrier    = fieldFirst ? right : left;
   if (encode(field, op, fresh, material) != *record)
   {
-    decode(*record); // Still reject damaged input when operands have changed.
-    return fresh;
+    // Older gyroid files used adaptive clipping even on exact period
+    // boxes. Their arc poles can straddle a naming-grid tie. Requalify
+    // that construction from the live operands under the same limits.
+    // Never use proximity or matching counts to adopt an archived graph.
+    {
+      const auto previous = decode(*record); // Reject damage even on changed operands.
+      if (!fresh.Boundary.UsedPeriodicGyroid || previous.Operation != op
+          || previous.Material != material
+          || previous.Topology.Boundary.Faces.size() != fresh.Boundary.Faces.size())
+        return fresh;
+      std::ostringstream saved, current;
+      BRep_ImplicitIO::Write(previous.Field, saved);
+      BRep_ImplicitIO::Write(field, current);
+      if (saved.str() != current.str())
+        return fresh;
+    }
+    auto adaptive = settings;
+    adaptive.Boundary.UsePeriodicGyroids = false;
+    auto prior = construct(adaptive);
+    if (!prior.Boundary.IsDone() || (material && !prior.IsValidated())
+        || encode(field, op, prior, material) != *record)
+      return fresh;
+    fresh = std::move(prior);
   }
   auto stored = decode(*record, &field, &fresh.Boundary);
   if (encode(stored.Field, op, stored.Topology, material) != *record)

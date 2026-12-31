@@ -1,11 +1,10 @@
 // Copyright (c) 2026 Kavin Teenakul
 // SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
 #include "BRepClass3d_ImplicitTrimInternal.pxx"
+#include "BRepClass3d_ImplicitIncidence.pxx"
 
 #include <Bnd_Box.hxx>
-#include <cstdint>
 #include <numeric>
-#include <unordered_map>
 
 namespace BRepClass3d_Trim
 {
@@ -124,10 +123,9 @@ void regions(Reference& ref, std::vector<Component>& comps, const Trim::Settings
 
 void connect(Reference& ref, const Trim::Settings& settings)
 {
-  const int                              count = int(ref.Triangles.size());
-  Groups                                 components(count), faces(count);
-  std::unordered_map<std::uint64_t, int> firstUse;
-  firstUse.reserve(size_t(count) * 3 / 2);
+  const int             count = int(ref.Triangles.size());
+  Groups                components(count), faces(count);
+  SegmentIndex          firstUse(ref.Nodes.size(), count);
   std::vector<Triangle> adjacent(count, {-1, -1, -1});
   std::vector<int>      first(ref.Nodes.size(), -1), degree(ref.Nodes.size(), 0);
   for (int i = 0; i < count; ++i)
@@ -140,11 +138,10 @@ void connect(Reference& ref, const Trim::Settings& settings)
       check(a != b, "collapsed_reference_edge");
       first[a] = i;
       ++degree[a];
-      const auto key       = (std::uint64_t(std::min(a, b)) << 32) | std::uint64_t(std::max(a, b));
-      const auto insertion = firstUse.emplace(key, 3 * i + j);
-      if (insertion.second)
+      const int code = firstUse.insert(a, b, 3 * i + j);
+      if (code < 0)
         continue;
-      const int code = insertion.first->second, k = code / 3, l = code % 3;
+      const int k = code / 3, l = code % 3;
       check(adjacent[k][l] < 0 && ref.Triangles[k][l] == b, "nonmanifold_edge_or_winding");
       adjacent[k][l] = i;
       adjacent[i][j] = k;

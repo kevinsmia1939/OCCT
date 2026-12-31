@@ -182,6 +182,36 @@ void roundTrip(const TopoDS_Shape& solid,
 }
 } // namespace
 
+TEST(BRepClass3dImplicitTrimIO, AdaptiveGyroidArchiveKeepsExactGraphOnlyAfterRequalification)
+{
+  const auto     box = BRepPrimAPI_MakeBox(10., 10., 10.).Solid();
+  const auto     f   = field(new Geom_ImplicitGyroid(5., 0.));
+  Body::Settings legacy;
+  legacy.Boundary.UsePeriodicGyroids = false;
+  bool       reused                  = false;
+  const auto old                     = IO::Build(box, f, Op::Common, legacy, true, nullptr, reused);
+  ASSERT_TRUE(old.IsValidated()) << old.Boundary.Reason;
+  EXPECT_FALSE(old.Boundary.UsedPeriodicGyroid);
+  const auto record = stored(f, Op::Common, old);
+  const auto plain  = IO::Build(box, f, Op::Common, {}, true, nullptr, reused);
+  ASSERT_TRUE(plain.IsValidated());
+  ASSERT_TRUE(plain.Boundary.UsedPeriodicGyroid);
+  EXPECT_NE(stored(f, Op::Common, plain), record);
+  const auto fromFile = IO::Build(box, f, Op::Common, {}, true, &record, reused);
+  ASSERT_TRUE(reused && fromFile.IsValidated());
+  EXPECT_FALSE(fromFile.Boundary.UsedPeriodicGyroid);
+  EXPECT_EQ(stored(f, Op::Common, fromFile), record);
+  EXPECT_EQ(fromFile.Boundary.EdgeFaces, old.Boundary.EdgeFaces);
+
+  // If the original proof can no longer be afforded, only the new
+  // independently checked construction may be returned.
+  Body::Settings limits;
+  limits.Boundary.MaximumCells = plain.Boundary.Cells;
+  const auto cheaper           = IO::Build(box, f, Op::Common, limits, true, &record, reused);
+  EXPECT_TRUE(cheaper.IsValidated() && !reused && cheaper.Boundary.UsedPeriodicGyroid);
+  EXPECT_EQ(stored(f, Op::Common, cheaper), stored(f, Op::Common, plain));
+}
+
 TEST(BRepClass3dImplicitTrimIO, DefaultGyroidBothSignsAndBoundary)
 {
   const auto stock = BRepPrimAPI_MakeBox(10., 10., 10.).Solid();

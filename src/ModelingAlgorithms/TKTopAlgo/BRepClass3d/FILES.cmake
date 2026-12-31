@@ -5,6 +5,8 @@ set(OCCT_BRepClass3d_FILES
   BRepClass3d_ImplicitBody.hxx
   BRepClass3d_ImplicitBodyInternal.pxx
   BRepClass3d_ImplicitBodyContact.pxx
+  BRepClass3d_ImplicitContactTree.hxx
+  BRepClass3d_ImplicitIncidence.pxx
   BRepClass3d_ImplicitBody.cxx
   BRepClass3d_ImplicitBodyShells.cxx
   BRepClass3d_ImplicitBodyEnclosures.cxx
@@ -20,6 +22,8 @@ set(OCCT_BRepClass3d_FILES
   BRepClass3d_ImplicitTrim.cxx
   BRepClass3d_ImplicitTrimBores.cxx
   BRepClass3d_ImplicitTrimContacts.cxx
+  BRepClass3d_ImplicitTrimGyroid.cxx
+  BRepClass3d_ImplicitTrimLevel.cxx
   BRepClass3d_ImplicitTrimSubdivision.cxx
   BRepClass3d_ImplicitTrimConnectivity.cxx
   BRepClass3d_ImplicitTrimCover.cxx

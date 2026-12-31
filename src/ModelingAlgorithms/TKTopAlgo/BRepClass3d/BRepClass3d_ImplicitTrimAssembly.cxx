@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Kavin Teenakul
 // SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
 #include "BRepClass3d_ImplicitTrimInternal.pxx"
+#include "BRepClass3d_ImplicitIncidence.pxx"
 
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
@@ -647,8 +648,9 @@ void Assembly::display()
     Out.TransportBound = 0.;
     return;
   }
-  auto&               preview = Out.Preview;
-  std::vector<size_t> uncertain;
+  auto&                     preview = Out.Preview;
+  std::vector<size_t>       uncertain;
+  std::vector<NodeGradient> gradients(Ref.Nodes.size());
   preview.Normals.reserve(Ref.Triangles.size());
   for (size_t i = 0; i < Ref.Triangles.size(); ++i)
   {
@@ -663,7 +665,10 @@ void Assembly::display()
     std::array<gp_Vec, 3> normals;
     for (int j = 0; j < 3; ++j)
     {
-      auto n = equation.Gradient(Ref.Nodes[t[j]]);
+      auto& entry = gradients[t[j]];
+      if (entry.Source != &equation)
+        entry = {&equation, equation.Gradient(Ref.Nodes[t[j]])};
+      const auto& n = entry.Value;
       check(n.Magnitude() > equation.GradientError && n.Dot(cross) > 0,
             "inverted_reference_triangle");
       normals[j] = n.Normalized();

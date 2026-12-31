@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
+#ifndef _BRepClass3d_ImplicitIncidence_HeaderFile
+#define _BRepClass3d_ImplicitIncidence_HeaderFile
+
+#include "BRepClass3d_ImplicitTrimInternal.pxx"
+
+namespace BRepClass3d_Trim
+{
+// Local to a single pass in a single frame. A vertex at a seam has
+// different gradients on the two incident supports.
+struct NodeGradient
+{
+  const Equation* Source = nullptr;
+  gp_Vec          Value;
+};
+
+// Compact lists of incident edges, indexed by the smaller node ID. Keep
+// matched pairs to detect third uses. Bound the list walk even at a large
+// cap fan by spilling only high-valence entries into an ordered map.
+class SegmentIndex
+{
+public:
+  SegmentIndex(size_t nodes, size_t triangles)
+      : Heads(nodes, -1)
+  {
+    Records.reserve(3 * triangles / 2);
+  }
+
+  int insert(int a, int b, int code)
+  {
+    if (b < a)
+      std::swap(a, b);
+    int length = 0;
+    for (int i = Heads[a]; i >= 0; i = Records[i].Next)
+    {
+      if (Records[i].End == b)
+        return Records[i].Code;
+      ++length;
+    }
+    if (length == 16)
+    {
+      auto entry = Overflow.try_emplace(Pair{a, b}, code);
+      return entry.second ? -1 : entry.first->second;
+    }
+    Records.push_back({b, code, Heads[a]});
+    Heads[a] = int(Records.size()) - 1;
+    return -1;
+  }
+
+  size_t size() const { return Records.size() + Overflow.size(); }
+
+private:
+  struct Record
+  {
+    int End, Code, Next;
+  };
+
+  std::vector<int>    Heads;
+  std::vector<Record> Records;
+  std::map<Pair, int> Overflow;
+};
+} // namespace BRepClass3d_Trim
+#endif

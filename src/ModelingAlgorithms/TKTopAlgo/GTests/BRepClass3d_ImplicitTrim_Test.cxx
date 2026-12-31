@@ -915,6 +915,166 @@ TEST(BRepClass3dImplicitTrim, AnalyticTangencyKeepsOneContactAndTheRegularMateri
   }
 }
 
+TEST(BRepClass3dImplicitTrim, PeriodicChartsCoverExactSheetsAndConverse)
+{
+  // Force the large-array choices in smaller models, including all
+  // transitions from compact interior triangles to the exterior caps.
+  struct Case
+  {
+    size_t Budget;
+    double Level;
+    double Period  = 10.;
+    int    Repeats = 1;
+  };
+
+  for (const auto& test : {Case{600000, 0.},
+                           Case{744, 0.},
+                           Case{216, 0., 1.},
+                           Case{3272, 0., .5, 3},
+                           Case{3272, 0., 1., 3},
+                           Case{600000, .23},
+                           Case{600000, -1.42},
+                           Case{600000, 1.49}})
+  {
+    const auto budget = test.Budget;
+    const auto level  = test.Level;
+    SCOPED_TRACE(level);
+    SCOPED_TRACE(budget);
+    const double   period = test.Period;
+    const double   length = period * test.Repeats;
+    const double   k      = 2 * Pi / period;
+    const auto     solid  = BRepPrimAPI_MakeBox(length, length, length).Solid();
+    const auto     field  = makeField(new Geom_ImplicitGyroid(period, level));
+    Trim::Settings limits;
+    limits.MaximumTriangles = budget;
+    const auto r            = Trim::Build(field, solid, Op::Common, limits);
+    ASSERT_NO_FATAL_FAILURE(audit(r, solid, field, Op::Common));
+    ASSERT_TRUE(r.UsedPeriodicGyroid);
+    EXPECT_LE(r.Preview.Triangles.size(), budget);
+    EXPECT_LE(r.Cells, limits.MaximumCells);
+    ASSERT_GT(r.TransportBound, 0.);
+    int roots = 0;
+    for (int i = 0; i < 29; ++i)
+      for (int j = 0; j < 29; ++j)
+      {
+        const double x = k * length * (i + .33) / 29, y = k * length * (j + .63) / 29;
+        const double b = std::sin(y), c = std::cos(x);
+        const double ratio = (level - std::sin(x) * std::cos(y)) / std::hypot(b, c);
+        if (std::abs(ratio) > 1.)
+          continue;
+        for (double sign : {-1., 1.})
+        {
+          double z = std::remainder(std::atan2(c, b) + sign * std::acos(ratio), 2 * Pi);
+          if (z < 0.)
+            z += 2 * Pi;
+          for (int row = 0; row < test.Repeats; ++row)
+          {
+            ASSERT_TRUE(
+              sheetWithin(r, gp_Pnt(x / k, y / k, z / k + row * period), r.TransportBound));
+            ++roots;
+          }
+        }
+      }
+    EXPECT_GT(roots, std::abs(level) > 1. ? 8 : 1000 * test.Repeats);
+    // Conversely bracket the analytic zero through triangle interiors and
+    // edge midpoints. Stay on a box plane when testing a trimming chord.
+    const auto& d = r.Preview;
+    for (size_t i = 0; i < d.Triangles.size(); ++i)
+    {
+      if (r.Sources[d.TriangleFaces[i]] != -1)
+        continue;
+      const auto& t = d.Triangles[i];
+      for (int skip = -1; skip < 3; ++skip)
+      {
+        gp_XYZ center;
+        for (int j = 0; j < 3; ++j)
+          if (j != skip)
+            center += d.Nodes[t[j]].XYZ();
+        const gp_Pnt p(center / (skip < 0 ? 3. : 2.));
+        const double x = k * p.X(), y = k * p.Y(), z = k * p.Z();
+        gp_Vec       n(std::cos(x) * std::cos(y) - std::sin(z) * std::sin(x),
+                       std::cos(y) * std::cos(z) - std::sin(x) * std::sin(y),
+                       std::cos(z) * std::cos(x) - std::sin(y) * std::sin(z));
+        for (int a = 1; a <= 3; ++a)
+          if (p.Coord(a) == 0. || p.Coord(a) == length)
+            n.SetCoord(a, 0.);
+        for (double sign : {-1., 1.})
+        {
+          auto q = p.Translated(n.Normalized() * (sign * r.TransportBound * .999));
+          for (int a = 1; a <= 3; ++a)
+            q.SetCoord(a, std::clamp(q.Coord(a), 0., length));
+          const double f = std::sin(k * q.X()) * std::cos(k * q.Y())
+                           + std::sin(k * q.Y()) * std::cos(k * q.Z())
+                           + std::sin(k * q.Z()) * std::cos(k * q.X()) - level;
+          ASSERT_GT(sign * f, 0.) << budget << " " << i << " " << skip;
+        }
+      }
+    }
+  }
+}
+
+TEST(BRepClass3dImplicitTrim, PeriodicWorkIsBoundedCancellableAndRequiresExactPhase)
+{
+  const auto solid       = BRepPrimAPI_MakeBox(10., 10., 10.).Solid();
+  const auto field       = makeField(new Geom_ImplicitGyroid(1.));
+  const auto before      = snapshot(solid, field);
+  auto       cannotBuild = [&](Trim::Settings opts) {
+    const auto rejected = Trim::Build(solid, field, Op::Common, opts);
+    noPartialResult(rejected);
+  };
+  Trim::Settings opts;
+  opts.MaximumCells = 64000;
+  cannotBuild(opts);
+  opts = {};
+  // The compact layout fits a 1 mm pitch at 0.1 mm. Verify its exact
+  // budget boundary and reject an accuracy request it cannot satisfy.
+  constexpr size_t compact = 82008;
+  for (size_t budget : {size_t(95000), compact})
+  {
+    opts.MaximumTriangles = budget;
+    const auto accepted   = Trim::Build(solid, field, Op::Common, opts);
+    ASSERT_NO_FATAL_FAILURE(audit(accepted, solid, field, Op::Common));
+    EXPECT_EQ(accepted.Preview.Triangles.size(), compact);
+    EXPECT_LE(accepted.SurfaceBound, .098);
+  }
+  opts.MaximumTriangles = compact - 1;
+  const auto shortage   = Trim::Build(solid, field, Op::Common, opts);
+  noPartialResult(shortage);
+  EXPECT_EQ(shortage.Reason, "triangle_budget");
+  opts.MaximumTriangles = 95000;
+  opts.Tolerance        = .09;
+  cannotBuild(opts);
+  opts              = {};
+  opts.MaximumDepth = 5;
+  cannotBuild(opts);
+  opts              = {};
+  opts.MaximumCells = 500000;
+  // A rounded pitch must never turn a tiny outer sliver into a corner.
+  noPartialResult(Trim::Build(solid,
+                              makeField(new Geom_ImplicitGyroid(std::nextafter(1., 2.))),
+                              Op::Common,
+                              opts));
+  opts.RegularizeLatticeCorners = false;
+  noPartialResult(Trim::Build(solid, field, Op::Common, opts));
+
+  struct Stop : Work::Control
+  {
+    bool        active = false;
+    mutable int ticks  = 0;
+
+    bool IsCancelled() const override { return active && ++ticks > 256; }
+
+    void EnterPhase(Work::Phase phase) override { active = phase == Work::Phase::Topology; }
+  } stop;
+
+  {
+    Work::Scope scope(stop);
+    EXPECT_THROW(Trim::Build(solid, field, Op::Common, {}), Standard_AbortiveTransaction);
+  }
+  EXPECT_GT(stop.ticks, 256);
+  EXPECT_EQ(snapshot(solid, field), before);
+}
+
 TEST(BRepClass3dImplicitTrim, CriticalGyroidExtremaNeverGrowSpuriousFaces)
 {
   const auto cube = BRepPrimAPI_MakeBox(10., 10., 10.).Solid();

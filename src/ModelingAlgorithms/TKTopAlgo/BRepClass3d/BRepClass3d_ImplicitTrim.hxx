@@ -47,12 +47,13 @@ public:
   struct Settings
   {
     double Tolerance         = 0.1; //!< World model length. Upper bound on total geometric error.
-    int    MaximumDepth      = 18;  //!< Finest dyadic level along each axis.
+    int    MaximumDepth      = 18;  //!< Limit spatial resolution to 2^depth along each axis.
     size_t MaximumCells      = 4000000;
     size_t MaximumTriangles  = 600000;
     size_t MaximumCoverCells = 2000000;
     bool   RegularizeLatticeCorners   = true; //!< Exact, monotone gyroid box corners only.
     bool   RegularizeAnalyticContacts = true; //!< Analytically proved point and circle contacts.
+    bool   UsePeriodicGyroids = true; //!< Reuse certified sections on exact whole-period boxes.
   };
 
   //! Disposable display data. Topological indices refer to Result arrays.
@@ -97,7 +98,8 @@ public:
     occ::handle<BRepTools_History>  History;
     Display                         Preview;
     size_t                          Cells = 0, Leaves = 0;
-    int                             FinestLevel    = 0;
+    int                             FinestLevel        = 0;
+    bool                            UsedPeriodicGyroid = false; //!< Diagnostic, never persisted.
     double                          TransportBound = 0, CurveBound = 0, SurfaceBound = 0;
     double                          MinimumTransversality = 0;
 

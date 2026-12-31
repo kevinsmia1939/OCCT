@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Kavin Teenakul
 // SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
 #include "BRepClass3d_ImplicitBodyInternal.pxx"
+#include "BRepClass3d_ImplicitIncidence.pxx"
 
 #include <BRep_Builder.hxx>
 #include <BRep_ImplicitTool.hxx>
@@ -204,13 +205,13 @@ void Audit::surface()
   const auto count = D.Triangles.size();
   // Keep matched keys until the end of the pass. Erasing a pair would
   // allow a second, oppositely oriented pair to reuse the same segment.
-  std::unordered_map<Key, int> segment;
-  segment.reserve(3 * count / 2);
-  size_t                paired = 0;
-  std::vector<Triangle> adjacent(count, {-1, -1, -1});
-  std::vector<int>      degree(D.Nodes.size()), seed(D.Nodes.size(), -1);
-  std::vector<int>      nodeShell(D.Nodes.size(), -1);
-  std::vector<int>      nodeCounts(Out.Shells.size());
+  SegmentIndex              segment(D.Nodes.size(), count);
+  std::vector<NodeGradient> gradients(D.Nodes.size());
+  size_t                    paired = 0;
+  std::vector<Triangle>     adjacent(count, {-1, -1, -1});
+  std::vector<int>          degree(D.Nodes.size()), seed(D.Nodes.size(), -1);
+  std::vector<int>          nodeShell(D.Nodes.size(), -1);
+  std::vector<int>          nodeCounts(Out.Shells.size());
   for (int i = 0; i < int(count); ++i)
   {
     Work::Checkpoint();
@@ -238,22 +239,24 @@ void Audit::surface()
     for (int j = 0; j < 3; ++j)
     {
       const auto a = t[j], b = t[(j + 1) % 3];
-      const auto gradient =
-        eq.Gradient(D.Nodes[a].Transformed(Data.ToLocal)).Transformed(Data.ToWorld);
-      const auto& n = D.Normals[i][j];
+      auto&      entry = gradients[a];
+      if (entry.Source != &eq)
+        entry = {&eq, eq.Gradient(D.Nodes[a].Transformed(Data.ToLocal)).Transformed(Data.ToWorld)};
+      const auto& gradient = entry.Value;
+      const auto& n        = D.Normals[i][j];
       check(gradient.Magnitude() > eq.GradientError && std::abs(n.SquareMagnitude() - 1.) <= 1.e-10
               && n.Dot(gradient) >= (1. - 1.e-9) * gradient.Magnitude() && n.Dot(cross) > 0.,
             "body_surface_orientation");
       const int end = 3 * i + j;
       seed[a]       = end;
       ++degree[a];
-      auto [it, first] = segment.emplace(directed(std::min(a, b), std::max(a, b)), end);
-      if (first)
+      const int code = segment.insert(a, b, end);
+      if (code < 0)
         continue;
-      const int other = it->second / 3, side = it->second % 3;
+      const int other = code / 3, side = code % 3;
       check(adjacent[other][side] == -1 && D.Triangles[other][side] == b,
             "body_nonmanifold_segment");
-      adjacent[i][j]        = it->second;
+      adjacent[i][j]        = code;
       adjacent[other][side] = end;
       ++paired;
       const int g = D.TriangleFaces[other];
@@ -267,7 +270,6 @@ void Audit::surface()
     }
   }
   check(paired == segment.size(), "body_open_reference");
-  segment.clear();
 
   // Every corner at a vertex must belong to one fan. This rejects a
   // pinched surface even when all its edge incidence counts are two.

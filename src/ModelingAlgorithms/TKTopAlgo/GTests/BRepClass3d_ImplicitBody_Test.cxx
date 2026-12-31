@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
 #include <BRepClass3d_ImplicitBody.hxx>
 #include <BRepClass3d_ImplicitBodyContact.pxx>
+#include <BRepClass3d_ImplicitContactTree.hxx>
+#include <BRepClass3d_ImplicitIncidence.pxx>
 #include <BRepClass3d_ImplicitWork.hxx>
 #include <BRep_ImplicitIO.hxx>
 #include <BRep_Tool.hxx>
@@ -28,9 +30,11 @@
 #include <TopoDS_Iterator.hxx>
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <sstream>
+#include <thread>
 
 namespace
 {
@@ -253,6 +257,289 @@ TEST(BRepClass3dImplicitBody, PeriodicGyroidBothSignsShareEverySeam)
         EXPECT_EQ(body.Classify(q.Outside, 0., 0), TopAbs_OUT);
       }
     EXPECT_EQ(snapshot(stock, fieldShape), before);
+  }
+}
+
+namespace
+{
+struct TestInterval
+{
+  int Low, High;
+
+  void extend(const TestInterval& b)
+  {
+    Low  = std::min(Low, b.Low);
+    High = std::max(High, b.High);
+  }
+
+  int axis() const { return 0; }
+
+  int key(int, int) const { return Low + High; }
+
+  bool overlaps(const TestInterval& b) const { return Low <= b.High && b.Low <= High; }
+};
+
+// Each interval overlaps exactly its three nearest neighbors on either
+// side, including contact at the endpoint. Use an odd, non-power-of-two
+// count to exercise uneven splits, full batches and one partial batch.
+template <int LeafSize>
+struct TestTree : BRepClass3d_ImplicitContactTree<TestInterval, LeafSize>
+{
+  static constexpr int Count = 17003;
+
+  static int position(int i) { return 2 * i % Count; }
+
+  TestTree()
+      : BRepClass3d_ImplicitContactTree<TestInterval, LeafSize>(Count)
+  {
+    for (int i = 0; i < Count; ++i)
+      this->Boxes.push_back({position(i), position(i) + 3});
+    this->Build();
+  }
+
+  void verify(size_t& tests, bool serial)
+  {
+    const auto                    caller = std::this_thread::get_id();
+    std::vector<std::atomic<int>> seen(3 * Count);
+    for (auto& n : seen)
+      n.store(0);
+    size_t pairs  = 0;
+    auto   charge = [&](size_t n) {
+      EXPECT_EQ(std::this_thread::get_id(), caller);
+      tests += n;
+    };
+    auto visit = [&](int i, int j) {
+      if (serial && std::this_thread::get_id() != caller)
+        return false;
+      const int a = position(i), b = position(j);
+      const int d = std::abs(a - b);
+      return d >= 1 && d <= 3 && seen[3 * std::min(a, b) + d - 1].fetch_add(1) == 0;
+    };
+    ASSERT_TRUE(this->Audit(pairs, charge, visit, LeafSize == 6));
+    EXPECT_EQ(pairs, 3u * Count - 6);
+    EXPECT_GE(tests, pairs);
+    for (int i = 0; i < Count; ++i)
+      for (int d = 1; d <= 3; ++d)
+        ASSERT_EQ(seen[3 * i + d - 1].load(), i + d < Count ? 1 : 0);
+
+    // One forbidden pair among the final leaves must still reject the result.
+    auto reject = [](int i, int j) { return std::min(position(i), position(j)) != Count - 2; };
+    EXPECT_FALSE(this->Audit(pairs, charge, reject, LeafSize == 6));
+
+    struct Cancel final : Work::Control
+    {
+      std::atomic<bool> Requested{false};
+
+      bool IsCancelled() const override { return Requested.load(); }
+    } cancel;
+
+    Work::Scope scope(cancel);
+    const auto  stop = [&](int, int) {
+      cancel.Requested.store(true);
+      return true;
+    };
+    EXPECT_THROW(this->Audit(pairs, charge, stop), Standard_AbortiveTransaction);
+  }
+};
+} // namespace
+
+TEST(BRepClass3dImplicitBody, ContactBatchesCheckAllPairsCancelAndHonorBusyPool)
+{
+  size_t nativeTests = 0, displayTests = 0;
+  TestTree<6>().verify(nativeTests, false);
+  TestTree<4>().verify(displayTests, false);
+  auto&                    pool = *OSD_ThreadPool::DefaultPool();
+  OSD_ThreadPool::Launcher busy(pool, pool.NbThreads());
+  size_t                   serialNative = 0, serialDisplay = 0;
+  TestTree<6>().verify(serialNative, true);
+  TestTree<4>().verify(serialDisplay, true);
+  EXPECT_EQ(nativeTests, serialNative);
+  EXPECT_EQ(displayTests, serialDisplay);
+}
+
+TEST(BRepClass3dImplicitBody, HighValenceCapRetainsFirstUseIncludingMatchedEdges)
+{
+  BRepClass3d_Trim::SegmentIndex index(2049, 2048);
+  for (int i = 1; i <= 2048; ++i)
+    ASSERT_EQ(index.insert(0, i, 3 * i), -1);
+  for (int i = 2048; i >= 1; --i)
+  {
+    ASSERT_EQ(index.insert(i, 0, 3 * i + 1), 3 * i);
+    ASSERT_EQ(index.insert(0, i, 3 * i + 2), 3 * i);
+  }
+  EXPECT_EQ(index.size(), 2048u);
+}
+
+TEST(BRepClass3dImplicitBody, LargePeriodicArraysKeepOneCheckedSolidWithOnlyExteriorCaps)
+{
+  for (const auto& [n, pitch] : {std::pair{10, 1.}, std::pair{20, .5}, std::pair{20, 1.}})
+  {
+    SCOPED_TRACE(n);
+    SCOPED_TRACE(pitch);
+    const double size  = pitch * n;
+    const auto   stock = BRepPrimAPI_MakeBox(size, size, size).Solid();
+    const auto   fn    = gyroid(0., pitch);
+    for (auto op : {Op::Common, Op::Cut})
+    {
+      auto body = Body::Build(stock, fn, op, {});
+      ASSERT_NO_FATAL_FAILURE(audit(body));
+      const auto& g = body.Boundary;
+      ASSERT_EQ(body.Solids.size(), 1u);
+      ASSERT_EQ(body.Shells.size(), 1u);
+      EXPECT_EQ(std::count(g.Sources.begin(), g.Sources.end(), -1), 1);
+      EXPECT_EQ(g.PointContacts.size(), 2u);
+      EXPECT_TRUE(g.UsedPeriodicGyroid);
+      EXPECT_EQ(g.Faces.size(), size_t(12 * n + 1));
+      EXPECT_EQ(g.Edges.size(), size_t(36 * n - 6));
+      EXPECT_EQ(g.Vertices.size(), size_t(24 * n - 5));
+      EXPECT_LE(g.Cells, 4000000u);
+      EXPECT_LE(g.Preview.Triangles.size(), 600000u);
+      if (n == 20)
+        EXPECT_LE(g.SurfaceBound, .098 * pitch);
+      EXPECT_LT(body.VolumeCells, 50000u);
+      encloses(body, .5 * size * size * size);
+      // The classification is independent of every generated triangle.
+      body.Boundary.Preview = {};
+      for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j)
+          for (int k = 0; k < n; ++k)
+          {
+            for (double offset : {.125, .875})
+            {
+              const bool inside = (offset > .5) == (op == Op::Common);
+              EXPECT_EQ(body.Classify(
+                          gp_Pnt((i + offset) * pitch, (j + offset) * pitch, (k + offset) * pitch),
+                          0.,
+                          0),
+                        inside ? TopAbs_IN : TopAbs_OUT);
+            }
+            if (i && j && k)
+              EXPECT_EQ(body.Classify(gp_Pnt(i * pitch, j * pitch, k * pitch), .001), TopAbs_ON);
+          }
+    }
+  }
+}
+
+TEST(BRepClass3dImplicitBody,
+     RectangularRepeatScalesAbsoluteVolumeUncertaintyWithoutBypassingLimits)
+{
+  auto       stock  = BRepPrimAPI_MakeBox(gp_Pnt(-6., -2., 2.), 12., 4., 6.).Solid();
+  auto       fn     = gyroid(0., 2.);
+  const auto common = Body::Build(fn, stock, Op::Common, {});
+  ASSERT_NO_FATAL_FAILURE(audit(common));
+  encloses(common, 144.);
+  gp_Trsf move;
+  move.SetRotation(gp_Ax1(gp_Pnt(), gp_Dir(1., 2., 3.)), .41);
+  move.SetTranslationPart(gp_Vec(1., 7., -4.));
+  const TopLoc_Location location(move);
+  stock.Move(location);
+  fn.Move(location);
+  Body::Settings opts;
+  opts.VolumeTolerance    = 1.;
+  opts.Boundary.Tolerance = .04;
+  const auto cut          = Body::Build(stock, fn, Op::Cut, opts);
+  ASSERT_NO_FATAL_FAILURE(audit(cut));
+  EXPECT_LE(cut.Boundary.SurfaceBound, .04);
+  EXPECT_GT(cut.VolumeCells, common.VolumeCells);
+  EXPECT_LE(cut.VolumeUpper - cut.VolumeLower, 1.);
+  encloses(cut, 144.);
+  complementary(common, cut, 288.);
+  EXPECT_EQ(cut.Classify(gp_Pnt(-5.75, -1.75, 2.25).Transformed(move), 0.), TopAbs_IN);
+  opts.MaximumVolumeCells = common.VolumeCells;
+  const auto tooTight     = Body::Build(stock, fn, Op::Cut, opts);
+  refuses(tooTight);
+  EXPECT_EQ(tooTight.Boundary.Reason, "body_volume_budget");
+  opts                     = {};
+  opts.MaximumContactTests = 1;
+  const auto noCheck       = Body::Build(stock, fn, Op::Cut, opts);
+  refuses(noCheck);
+  EXPECT_EQ(noCheck.Boundary.Reason, "body_contact_budget");
+}
+
+TEST(BRepClass3dImplicitBody, CenteredPeriodicBoxesKeepThePhaseAndBothMaterialSigns)
+{
+  const auto stock = BRepPrimAPI_MakeBox(gp_Pnt(-3., -4., -1.), 6., 8., 2.).Solid();
+  // Odd, even, odd half-period offsets. Reflect two *different*
+  // coordinate directions to restore the phase of the products.
+  for (double level : {0., .23, -.23, 1.49, -1.49})
+  {
+    SCOPED_TRACE(level);
+    const auto f      = gyroid(level, 2.);
+    const auto common = Body::Build(stock, f, Op::Common, {});
+    const auto cut    = Body::Build(stock, f, Op::Cut, {});
+    ASSERT_NO_FATAL_FAILURE(audit(common));
+    ASSERT_NO_FATAL_FAILURE(audit(cut));
+    ASSERT_TRUE(common.Boundary.UsedPeriodicGyroid);
+    ASSERT_TRUE(cut.Boundary.UsedPeriodicGyroid);
+    complementary(common, cut, 96.);
+    if (!level)
+      encloses(common, 48.);
+    if (std::abs(level) > 1.)
+    {
+      ASSERT_EQ((level > 0. ? cut : common).Solids.size(), 96u);
+      ASSERT_EQ((level > 0. ? common : cut).Shells.size(), 97u);
+    }
+    for (int i = -11; i < 12; i += 2)
+      for (int j = -15; j < 16; j += 2)
+        for (int k = -3; k < 4; k += 2)
+        {
+          const double a = i * pi / 4, b = j * pi / 4, c = k * pi / 4;
+          const double v =
+            std::sin(a) * std::cos(b) + std::sin(b) * std::cos(c) + std::sin(c) * std::cos(a);
+          if (std::abs(v - level) < 1.e-6)
+            continue;
+          const gp_Pnt p(i * .25, j * .25, k * .25);
+          ASSERT_EQ(common.Classify(p, 0.), v < level ? TopAbs_IN : TopAbs_OUT);
+          ASSERT_EQ(cut.Classify(p, 0.), v > level ? TopAbs_IN : TopAbs_OUT);
+        }
+  }
+}
+
+TEST(BRepClass3dImplicitBody, PeriodicIslandsAndCavitiesRetainDistinctOwners)
+{
+  const auto     stock = BRepPrimAPI_MakeBox(10., 10., 10.).Solid();
+  const auto     fn    = gyroid(1.49, 2.);
+  Body::Settings limits;
+  limits.VolumeTolerance = .1;
+  const auto cut         = Body::Build(stock, fn, Op::Cut, limits);
+  const auto common      = Body::Build(stock, fn, Op::Common, {});
+  ASSERT_TRUE(cut.IsValidated()) << cut.Boundary.Reason;
+  ASSERT_TRUE(common.IsValidated()) << common.Boundary.Reason;
+  ASSERT_TRUE(cut.Boundary.UsedPeriodicGyroid && common.Boundary.UsedPeriodicGyroid);
+  ASSERT_EQ(cut.Solids.size(), 1000u);
+  ASSERT_EQ(cut.Shells.size(), 1000u);
+  ASSERT_EQ(common.Solids.size(), 1u);
+  ASSERT_EQ(common.Shells.size(), 1001u);
+  EXPECT_LE(cut.VolumeUpper - cut.VolumeLower, limits.VolumeTolerance);
+  complementary(common, cut, 1000.);
+  std::vector<int> owners(cut.Solids.size());
+  for (int i = 1; i < 40; i += 2)
+    for (int j = 1; j < 40; j += 2)
+      for (int k = 1; k < 40; k += 2)
+      {
+        const double a = i * pi / 4, b = j * pi / 4, c = k * pi / 4;
+        if (std::sin(a) * std::cos(b) + std::sin(b) * std::cos(c) + std::sin(c) * std::cos(a)
+            < 1.49)
+          continue;
+        const gp_Pnt center(.25 * i, .25 * j, .25 * k);
+        const auto   q = cut.Query(center, .001);
+        ASSERT_EQ(q.State, TopAbs_IN);
+        ASSERT_GE(q.Region, 0);
+        ASSERT_EQ(++owners.at(q.Region), 1);
+        ASSERT_EQ(common.Classify(center, .001), TopAbs_OUT);
+      }
+  for (size_t i = 0; i < cut.Solids.size(); ++i)
+  {
+    ASSERT_EQ(owners[i], 1);
+    const auto& solid = cut.Solids[i];
+    ASSERT_GT(solid.VolumeLower, 0.);
+    // At a maximum, the phase Hessian norm <= 2 gives an interior
+    // ball of radius sqrt(1.5-1.49)/pi. Independently computed witness
+    // balls can give slightly different lower bounds on congruent parts.
+    EXPECT_GE(solid.VolumeUpper, 4. * pi / 3 * std::pow(.1 / pi, 3));
+    EXPECT_LE(solid.VolumeLower, cut.Solids.front().VolumeUpper);
+    EXPECT_GE(solid.VolumeUpper, cut.Solids.front().VolumeLower);
+    EXPECT_EQ(cut.Query(solid.Interior, 0.).Region, int(i));
   }
 }
 

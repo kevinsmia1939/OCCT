@@ -48,6 +48,8 @@ public:
   //! and freshly qualified construction. Otherwise keep the fresh geometry.
   //! History, the classifier, the display and all bounds always come from
   //! the new build. Pass a null record for an ordinary new construction.
+  //! On an exact-period gyroid, an older adaptive construction may be
+  //! requalified under the same limits if the new section layout differs.
   Standard_EXPORT static Body::Result Build(const TopoDS_Shape&   theLeft,
                                             const TopoDS_Shape&   theRight,
                                             Trim::Operation       theOperation,

@@ -3,6 +3,7 @@
 #include "BRepClass3d_ImplicitBodyInternal.pxx"
 #include "BRepClass3d_ImplicitBodyContact.pxx"
 #include "BRepClass3d_ImplicitTrimMotion.pxx"
+#include <BRepClass3d_ImplicitContactTree.hxx>
 #include <numeric>
 
 namespace BRepClass3d_Body
@@ -12,7 +13,7 @@ namespace
 using Contact::Points;
 using Contact::Ray;
 
-void extend(Box& box, const gp_Pnt& p)
+void grow(Box& box, const gp_Pnt& p)
 {
   for (int i = 1; i <= 3; ++i)
   {
@@ -21,13 +22,25 @@ void extend(Box& box, const gp_Pnt& p)
   }
 }
 
-struct Node
+struct TriangleBox : Box
 {
-  Box Bounds;
-  int Begin, End, Left = 0, Right = 0;
+  void extend(const TriangleBox& other)
+  {
+    grow(*this, other.Low);
+    grow(*this, other.High);
+  }
+
+  int axis() const
+  {
+    const auto span = High.XYZ() - Low.XYZ();
+    const int  axis = span.Y() > span.X() ? 2 : 1;
+    return span.Z() > span.Coord(axis) ? 3 : axis;
+  }
+
+  double key(int axis, int) const { return Low.Coord(axis) + High.Coord(axis); }
 };
 
-struct Index
+struct Index : BRepClass3d_ImplicitContactTree<TriangleBox, 6>
 {
   const Construction&   Data;
   const Body::Settings& Limits;
@@ -35,33 +48,29 @@ struct Index
   const Trim::Result&   B;
   const Trim::Display&  D;
   const Points&         P;
-  std::vector<Box>      Boxes, Regions;
-  std::vector<Node>     Tree;
-  std::vector<int>      Order;
+  std::vector<Box>      Regions;
 
   Index(const Construction&   data,
         const Body::Settings& limits,
         Body::Result&         out,
         const Points&         points)
-      : Data(data),
+      : BRepClass3d_ImplicitContactTree(out.Boundary.Preview.Triangles.size()),
+        Data(data),
         Limits(limits),
         Out(out),
         B(out.Boundary),
         D(B.Preview),
         P(points),
-        Regions(out.Solids.size()),
-        Order(D.Triangles.size())
+        Regions(out.Solids.size())
   {
-    std::iota(Order.begin(), Order.end(), 0);
-    Boxes.reserve(Order.size());
     std::vector<bool> used(Regions.size());
     for (int i : Order)
     {
       Work::Checkpoint();
       const auto& t = D.Triangles[i];
-      Box         box{P[t[0]], P[t[0]]};
-      extend(box, P[t[1]]);
-      extend(box, P[t[2]]);
+      TriangleBox box{{P[t[0]], P[t[0]]}};
+      grow(box, P[t[1]]);
+      grow(box, P[t[2]]);
       Boxes.push_back(box);
       const int r = region(i);
       if (!used[r])
@@ -69,27 +78,27 @@ struct Index
         Regions[r] = box;
         used[r]    = true;
       }
-      extend(Regions[r], box.Low);
-      extend(Regions[r], box.High);
+      grow(Regions[r], box.Low);
+      grow(Regions[r], box.High);
     }
     check(std::find(used.begin(), used.end(), false) == used.end(), "body_missing_region");
-    build(0, int(Order.size()));
+    Build();
   }
 
   int region(int i) const { return B.FaceRegions[D.TriangleFaces[i]]; }
 
   int shell(int i) const { return B.FaceComponents[D.TriangleFaces[i]]; }
 
-  int  build(int begin, int end);
-  void contacts(int a, int b);
+  void contacts();
   bool crossing(int id, const Ray&, int skip, int selected, std::vector<int>&) const;
   void nesting();
   bool near(int id, const Box& box, double pad, int selected) const;
   bool possible(const Box& box, double pad, int selected) const;
 
-  void tick() const
+  void tick(size_t count = 1) const
   {
-    check(++Out.ContactTests <= Limits.MaximumContactTests,
+    Out.ContactTests += count;
+    check(Out.ContactTests <= Limits.MaximumContactTests,
           "body_contact_budget",
           Trim::Status::Budget);
     if ((Out.ContactTests & 1023) == 0)
@@ -97,72 +106,11 @@ struct Index
   }
 };
 
-int Index::build(int begin, int end)
+void Index::contacts()
 {
-  Work::Checkpoint();
-  const int index = int(Tree.size());
-  Box       box   = Boxes[Order[begin]];
-  for (int k = begin + 1; k < end; ++k)
-  {
-    if ((k & 4095) == 0)
-      Work::Checkpoint();
-    extend(box, Boxes[Order[k]].Low);
-    extend(box, Boxes[Order[k]].High);
-  }
-  Tree.push_back({box, begin, end});
-  if (end - begin > 6)
-  {
-    const auto span = box.High.XYZ() - box.Low.XYZ();
-    int        axis = span.Y() > span.X() ? 2 : 1;
-    if (span.Z() > span.Coord(axis))
-      axis = 3;
-    auto      center = [&](int i) { return Boxes[i].Low.Coord(axis) + Boxes[i].High.Coord(axis); };
-    const int mid    = begin + (end - begin) / 2;
-    std::nth_element(Order.begin() + begin,
-                     Order.begin() + mid,
-                     Order.begin() + end,
-                     [&](int i, int j) { return center(i) < center(j); });
-    const int left = build(begin, mid), right = build(mid, end);
-    Tree[index].Left  = left;
-    Tree[index].Right = right;
-  }
-  return index;
-}
-
-void Index::contacts(int a, int b)
-{
-  tick();
-  const auto& x = Tree[a];
-  const auto& y = Tree[b];
-  if (!x.Bounds.overlaps(y.Bounds))
-    return;
-  if (a == b && x.Left)
-  {
-    contacts(x.Left, x.Left);
-    contacts(x.Left, x.Right);
-    contacts(x.Right, x.Right);
-  }
-  else if (x.Left && (!y.Left || x.End - x.Begin >= y.End - y.Begin))
-  {
-    contacts(x.Left, b);
-    contacts(x.Right, b);
-  }
-  else if (y.Left)
-  {
-    contacts(a, y.Left);
-    contacts(a, y.Right);
-  }
-  else
-    for (int i = x.Begin; i < x.End; ++i)
-      for (int j = (a == b ? i + 1 : y.Begin); j < y.End; ++j)
-      {
-        tick();
-        const int u = Order[i], v = Order[j];
-        if (!Boxes[u].overlaps(Boxes[v]))
-          continue;
-        ++Out.ContactPairs;
-        check(Contact::separated(P, D.Triangles[u], D.Triangles[v]), "body_nonindexed_contact");
-      }
+  auto charge = [&](size_t n) { tick(n); };
+  auto test   = [&](int u, int v) { return Contact::separated(P, D.Triangles[u], D.Triangles[v]); };
+  check(Audit(Out.ContactPairs, charge, test), "body_nonindexed_contact");
 }
 
 // An independent, oriented axis-ray count. A ray through an edge or
@@ -302,8 +250,17 @@ bool Index::near(int id, const Box& box, double pad, int selected) const
 bool Index::possible(const Box& box, double pad, int selected) const
 {
   tick();
-  if (!Regions[selected].overlaps(box, pad))
+  const auto& bounds = Regions[selected];
+  if (!bounds.overlaps(box, pad))
     return false;
+  // When the entire region falls in this cell, so does at least one
+  // of its triangles. No tree search is needed to keep it as a candidate.
+  bool contained = true;
+  for (int j = 1; j <= 3; ++j)
+    if (box.Low.Coord(j) > bounds.Low.Coord(j) || box.High.Coord(j) < bounds.High.Coord(j))
+      contained = false;
+  if (contained)
+    return true;
   if (near(0, box, pad, selected))
     return true;
   // No point of this region's boundary can enter the box during
@@ -464,7 +421,7 @@ void enclosures(Construction&         data,
   const auto& p = out.Boundary.Preview.Nodes;
   {
     Index world(data, limits, out, p);
-    world.contacts(0, 0);
+    world.contacts();
     if (data.PlacementError == 0.)
     {
       qualify(world);
@@ -481,7 +438,7 @@ void enclosures(Construction&         data,
     local.push_back(v.Transformed(data.ToLocal));
   }
   Index index(data, limits, out, local);
-  index.contacts(0, 0);
+  index.contacts();
   qualify(index);
 }
 } // namespace BRepClass3d_Body

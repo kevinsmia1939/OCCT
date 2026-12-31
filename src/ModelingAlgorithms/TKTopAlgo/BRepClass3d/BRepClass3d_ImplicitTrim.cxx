@@ -410,6 +410,38 @@ void prepareCorners(Input& input, const ShapeMap& vertices, double tolerance)
     return;
   const auto& eq    = input.Functions.front();
   const auto& field = static_cast<const Geom_ImplicitGyroid&>(*eq.Field);
+  // Only an unperforated axial box with exact full periods on all
+  // three axes has matching opposing sections. Never round a sliver
+  // away. LatticeJet also bounds the integer indices and phase error.
+  std::array<int, 3> periods{};
+  double             cornerValue;
+  gp_Vec             derivative;
+  const double       level = std::abs(field.IsoValue());
+  // Very small corner islands and nearly tangent edge roots need the
+  // adaptive solver. On a box edge |dF/dphase| = sqrt(1-level^2).
+  const bool isolated = level > std::sqrt(2.) + .005 && level < 1.5 - .005;
+  if (input.Sources.size() == 6
+      && (level == 0. || (level >= 1.e-5 && level * level <= .75) || isolated)
+      && field.LatticeJet(input.Low, cornerValue, derivative)
+      && field.LatticeJet(input.High, cornerValue, derivative))
+  {
+    for (int i = 0; i < 3; ++i)
+    {
+      const double a = std::round(4 * (input.Low.Coord(i + 1) / field.Period()));
+      const double b = std::round(4 * (input.High.Coord(i + 1) / field.Period()));
+      if (b <= a || int(a) % 2 != 0 || int(b - a) % 4 != 0)
+      {
+        periods = {};
+        break;
+      }
+      periods[i] = int(b - a) / 4;
+    }
+  }
+  if (field.IsoValue() != 0. && periods[0])
+  {
+    input.Periods = periods;
+    return;
+  }
   TopoDS_Face local;
   BRep_Builder()
     .MakeImplicitFace(local, eq.Field, input.Low, input.High, TopLoc_Location(), tolerance);
@@ -445,6 +477,9 @@ void prepareCorners(Input& input, const ShapeMap& vertices, double tolerance)
       input.Exclusions.push_back({germ.Minimum, germ.Maximum});
     input.Corners.push_back(c);
   }
+
+  if (input.Corners.size() == 8)
+    input.Periods = periods;
 }
 
 // Reuse the dyadic contact predicate on original sphere data. The carrier
@@ -1290,9 +1325,21 @@ BRepClass3d_ImplicitTrim::Result BRepClass3d_ImplicitTrim::build(
       limits.Tolerance -= 2 * allowance;
     }
     Work::EnterPhase(Work::Phase::Topology);
-    auto ref = subdivide(input, limits, result);
+    if (!settings.UsePeriodicGyroids)
+      input.Periods = {};
+    result.UsedPeriodicGyroid = input.Periods[0] != 0;
+    auto ref                  = result.UsedPeriodicGyroid ? periodicGyroid(input, limits, result)
+                                                          : subdivide(input, limits, result);
     Work::EnterPhase(Work::Phase::TrimAttachment);
     connect(ref, limits);
+    // The periodic chart has no local motion tree. Its one field section
+    // and one shell must have been joined across every internal seam.
+    if (input.Periods[0] && !input.Corners.empty())
+      check(std::count(ref.FacePatches.begin(), ref.FacePatches.end(), 0) == 1
+              && std::all_of(ref.FaceComponents.begin(),
+                             ref.FaceComponents.end(),
+                             [](int i) { return i == 0; }),
+            "disconnected_periodic_gyroid");
     Work::EnterPhase(Work::Phase::Geometry);
     assemble(input, ref, limits, result);
     if (!location.IsIdentity())
